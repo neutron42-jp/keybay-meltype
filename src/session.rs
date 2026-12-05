@@ -791,20 +791,8 @@ impl MeltypeSessionPool {
                     ..Default::default()
                 });
             }
-            let (live_surface, _, hint, spelling) =
+            let (live_surface, _, _hint, _spelling) =
                 self.run_method2_clauses(&full_reading, &before, &after)?;
-            let mut hint_parts = Vec::new();
-            if let Some(sp) = spelling {
-                hint_parts.push(sp);
-            }
-            if let Some(h) = hint {
-                hint_parts.push(h);
-            }
-            let prompt_hint = if hint_parts.is_empty() {
-                None
-            } else {
-                Some(hint_parts.join("　"))
-            };
             return Ok(ConvertOutput {
                 segment_candidates: vec![Vec::new(); req.segments.len()],
                 preedit_spans: Some(vec![StyledSpan {
@@ -819,7 +807,7 @@ impl MeltypeSessionPool {
                     focus: String::new(),
                     after: String::new(),
                 }),
-                prompt_hint,
+                prompt_hint: None,
                 page_size: Some(9),
                 ..Default::default()
             });

@@ -1,5 +1,5 @@
 import type { HostContext, LayoutPlugin, RenderSnapshot, StateSnapshot } from '../../types/keybay';
-import { buildPreeditRender, decideLayoutHint } from 'keybay/shared/layout';
+import { renderStandardLayout } from 'keybay/shared/layout';
 
 export const manifest = {
   id: 'meltype.layout',
@@ -58,54 +58,17 @@ export function apply(ctx: HostContext): LayoutPlugin {
 
   return {
     render(state: StateSnapshot): RenderSnapshot {
-      const preeditRender = buildPreeditRender(state);
-      const hasPreedit = preeditRender !== null;
-
-      const items = state.segment_candidates[state.active_segment] || [];
-      const curIdx = state.selected_candidate[state.active_segment] ?? 0;
-      const paging = state.candidate_paging;
-      const numbered = state.custom_data?.meltype_numbered === true;
-
-      let candidatesRender = null;
-      if (items.length > 0) {
-        const labels = items.map((_, i) => (numbered ? `${(i % 9) + 1}. ` : ''));
-        candidatesRender = {
-          items,
-          cursor_index: paging?.unfocused ? null : curIdx,
-          page_size: state.page_size || 9,
-          layout_hint: decideLayoutHint(layoutMode, items),
-          selection_labels: labels,
-          total_count: null,
-          page_offset: 0,
-          has_prev: null,
-          has_next: null,
-        };
-      }
-
-      const auxDown =
-        typeof state.custom_data?.meltype_aux_down === 'string' &&
-        state.custom_data.meltype_aux_down.length > 0
-          ? (state.custom_data.meltype_aux_down as string)
-          : null;
-
-      let auxUp: string | null = null;
-      let auxAutoHideMs = 0;
-      const nativeMs = Number(state.custom_data?.meltype_mode_popup_ms ?? 0);
-      if (showModePopup && !hasPreedit && (nativeMs > 0 || state.mode_changed)) {
-        auxUp = state.mode === 'Hiragana' ? 'あ' : state.mode === 'Direct' ? 'A' : 'A';
-        auxAutoHideMs = nativeMs > 0 ? nativeMs : fallbackMs;
-      }
-
-      return {
-        consumed: true,
-        client_preedit: preeditMode === 'inline' ? preeditRender : null,
-        popup_preedit: preeditMode === 'popup' ? preeditRender : null,
-        aux_up: auxUp,
-        aux_down: auxDown,
-        aux_auto_hide_ms: auxAutoHideMs,
-        candidates: candidatesRender,
-        epoch: state.epoch,
-      };
+      return renderStandardLayout(state, {
+        layoutMode,
+        preeditMode,
+        labelStyle: 'backend',
+        showAuxUp: false,
+        showAuxDown: true,
+        showModePopup,
+        fallbackPopupMs: fallbackMs,
+        showSegmentFallback: true,
+        pagedHeader: false,
+      });
     },
   };
 }

@@ -201,7 +201,7 @@ impl MeltypeSessionPool {
         {
             let _ = self.reset_session(session_id);
             state.clear_composition();
-            clear_meltype_custom(&mut state.custom_data);
+            state.mode_popup_ms = None;
             state.mode = InputMode::Direct;
             state.epoch += 1;
             return Ok(SessionIntentOutcome {
@@ -256,41 +256,83 @@ impl MeltypeSessionPool {
         Ok(apply_meltype_output(sess, state, parsed))
     }
 
+    /// Extract editable hiragana reading from the current active Meltype composition via F6.
+    pub fn extract_editable_reading(
+        &self,
+        session_id: u64,
+        state: &SessionState,
+    ) -> Result<Option<String>> {
+        if state.preedit.text.is_empty()
+            || state.mode == InputMode::Direct
+            || state.preedit.text.is_ascii()
+        {
+            return Ok(None);
+        }
+        let mut guard = self.sessions.lock().expect("meltype sessions lock");
+        let Some(sess) = guard.get_mut(&session_id) else {
+            return Ok(None);
+        };
+        let f6 = serde_json::json!({
+            "version": 1,
+            "type": "KeyPressed",
+            "instance": "keybay",
+            "field": { "composing": true, "traits": [], "canRemove": false },
+            "key": { "vk": 0x75, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+        });
+        let raw = sess.host.handle_json(&f6.to_string())?;
+        let parsed: MeltypeOutput = serde_json::from_str(&raw)?;
+        let reading = parsed
+            .result
+            .view
+            .map(|v| v.text)
+            .filter(|t| !t.is_empty());
+
+        if reading.is_some() {
+            let reset_req = serde_json::json!({
+                "version": 1,
+                "type": "CommitRequested",
+                "instance": "keybay",
+                "field": { "composing": sess.preedit_visible, "traits": [], "canRemove": false },
+                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
+            });
+            let _ = sess.host.handle_json(&reset_req.to_string());
+            sess.preedit_visible = false;
+            sess.shift_held = false;
+        }
+        Ok(reading)
+    }
+
     /// Fallback stateless candidate conversion when used alongside external Preedit/Segmenter slots.
     pub fn convert_segments_stateless(&self, segments: &[Segment]) -> Result<Vec<Vec<Candidate>>> {
         let lib = MeltypeNativeLib::global()?;
         let host = lib.create_host()?;
         let mut all = Vec::with_capacity(segments.len());
+        let jp = serde_json::json!({
+            "version": 1,
+            "type": "JapaneseModeSelected",
+            "instance": "keybay-stateless",
+            "field": { "composing": false, "traits": [], "canRemove": false }
+        });
+        let _ = host.handle_json(&jp.to_string());
+
         for seg in segments {
             let mut list = Vec::new();
-            // Ensure Japanese mode and feed each char of the reading, then press Space to fetch candidates.
-            let jp = serde_json::json!({
-                "version": 1,
-                "type": "JapaneseModeSelected",
-                "instance": "keybay-stateless",
-                "field": { "composing": false, "traits": [], "canRemove": false }
-            });
-            let _ = host.handle_json(&jp.to_string());
-
-            for ch in seg.reading.chars() {
-                let kp = serde_json::json!({
-                    "version": 1,
-                    "type": "KeyPressed",
-                    "instance": "keybay-stateless",
-                    "field": { "composing": true, "traits": [], "canRemove": false },
-                    "key": { "vk": 0, "ch": ch as u32, "shift": false, "ctrl": false, "alt": false, "command": false }
-                });
-                let _ = host.handle_json(&kp.to_string());
-            }
-
-            let space = serde_json::json!({
+            // Method 2 reconversion: pass selection reading + vk Convert (0x1C), zero romaji tables needed.
+            let conv = serde_json::json!({
                 "version": 1,
                 "type": "KeyPressed",
                 "instance": "keybay-stateless",
-                "field": { "composing": true, "traits": [], "canRemove": false },
-                "key": { "vk": 0x20, "ch": 0x20, "shift": false, "ctrl": false, "alt": false, "command": false }
+                "field": {
+                    "before": "",
+                    "after": "",
+                    "selection": seg.reading,
+                    "composing": false,
+                    "traits": [],
+                    "canRemove": false
+                },
+                "key": { "vk": 0x1C, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
             });
-            if let Ok(raw) = host.handle_json(&space.to_string())
+            if let Ok(raw) = host.handle_json(&conv.to_string())
                 && let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw)
                 && let Some(view) = out.result.view
             {
@@ -331,9 +373,10 @@ impl MeltypeSessionPool {
             all.push(list);
             let reset = serde_json::json!({
                 "version": 1,
-                "type": "InstanceDestroyed",
+                "type": "CommitRequested",
                 "instance": "keybay-stateless",
-                "field": { "composing": false, "traits": [], "canRemove": false }
+                "field": { "composing": true, "traits": [], "canRemove": false },
+                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
             });
             let _ = host.handle_json(&reset.to_string());
         }
@@ -624,14 +667,6 @@ fn build_ime_event(sess: &mut PerSession, state: &SessionState, intent: &Intent)
     }
 }
 
-fn clear_meltype_custom(custom: &mut serde_json::Value) {
-    if let Some(obj) = custom.as_object_mut() {
-        obj.remove("meltype_aux_down");
-        obj.remove("meltype_numbered");
-        obj.remove("meltype_mode_popup_ms");
-    }
-}
-
 /// UTF-16 `caret_back` units from the end of `text` -> UTF-8 byte offset.
 fn caret_byte_from_back(text: &str, caret_back_utf16: i64) -> usize {
     if caret_back_utf16 <= 0 {
@@ -665,15 +700,13 @@ fn apply_meltype_output(
         _ => InputMode::HalfAlpha,
     };
 
-    clear_meltype_custom(&mut state.custom_data);
-    if out.state.mode_indicator_ms > 0
-        && let Some(obj) = state.custom_data.as_object_mut()
-    {
-        obj.insert(
-            "meltype_mode_popup_ms".into(),
-            serde_json::json!(out.state.mode_indicator_ms),
-        );
-    }
+    state.mode_popup_ms = if out.state.mode_indicator_ms > 0 {
+        Some(out.state.mode_indicator_ms as u32)
+    } else {
+        None
+    };
+    state.aux_up_text = None;
+    state.aux_down_text = None;
 
     let mut commit_buf = String::new();
     let mut deletion_range: Option<DeletionRange> = None;
@@ -815,6 +848,8 @@ fn apply_meltype_output(
                     has_next: None,
                     footer_label: None,
                     unfocused,
+                    selection_labels: Vec::new(),
+                    numbered: Some(cands.numbered),
                 });
 
                 if let Some(meaning) = cands.selected_meaning
@@ -822,18 +857,10 @@ fn apply_meltype_output(
                 {
                     aux_parts.push(meaning);
                 }
-                if let Some(obj) = state.custom_data.as_object_mut() {
-                    obj.insert("meltype_numbered".into(), serde_json::json!(cands.numbered));
-                }
             }
 
-            if !aux_parts.is_empty()
-                && let Some(obj) = state.custom_data.as_object_mut()
-            {
-                obj.insert(
-                    "meltype_aux_down".into(),
-                    serde_json::json!(aux_parts.join("　")),
-                );
+            if !aux_parts.is_empty() {
+                state.aux_down_text = Some(aux_parts.join("　"));
             }
         }
     }
@@ -926,6 +953,10 @@ mod tests {
             selected_candidate: Vec::new(),
             page_size: 9,
             candidate_paging: None,
+            aux_up_text: None,
+            aux_down_text: None,
+            mode_popup_ms: None,
+            correction_active: false,
             surrounding_text: None,
             surrounding_cursor: 0,
             surrounding_anchor: 0,
@@ -975,6 +1006,36 @@ mod tests {
             "expected Meltype auto-detection to keep 'hello' as English, got '{}'",
             st.preedit.text
         );
+
+        // 3) Stateless Method 2 reconversion works on hiragana segments directly.
+        let stateless = pool
+            .convert_segments_stateless(&[Segment {
+                reading: "にほんご".into(),
+                start_byte: 0,
+                end_byte: "にほんご".len(),
+                locked: false,
+            }])
+            .unwrap();
+        assert!(
+            stateless[0].iter().any(|c| c.text == "日本語"),
+            "expected Method 2 stateless conversion to yield 日本語, got {:?}",
+            stateless[0].iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 4) extract_editable_reading returns None for pure ASCII English preedit, and hiragana for converted Japanese.
+        assert_eq!(pool.extract_editable_reading(7001, &st).unwrap(), None);
+        pool.reset_session(7001).unwrap();
+        st.clear_composition();
+        for ch in ['n', 'i', 'h', 'o', 'n', 'g', 'o'] {
+            let s = ch.to_string();
+            pool.handle_intent(7001, &mut st, &Intent::RawKey { key: key_ev(ch as u32, &s) })
+                .unwrap();
+        }
+        pool.handle_intent(7001, &mut st, &Intent::StartConvert)
+            .unwrap();
+        let extracted = pool.extract_editable_reading(7001, &st).unwrap();
+        assert_eq!(extracted.as_deref(), Some("にほんご"));
+
         pool.close_session(7001);
     }
 }

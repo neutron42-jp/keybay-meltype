@@ -1583,8 +1583,11 @@ mod tests {
         assert_eq!(&s[..caret_byte_from_back(s, 3)], "日本");
     }
 
+    static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn live_meltype_japanese_conversion_and_english_detection() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         if crate::native::resolve_runtime_dir().is_none() {
             return;
         }
@@ -1696,6 +1699,7 @@ mod tests {
 
     #[test]
     fn open_pipeline_preedit_segmenter_converter_work_independently() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         if crate::native::resolve_runtime_dir().is_none() {
             return;
         }

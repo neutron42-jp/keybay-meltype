@@ -28,11 +28,35 @@ struct PreeditMirror {
     last_buf: PreeditBuffer,
     typed_seq: String,
     is_english: bool,
+    host: Option<MeltypeHost>,
+    committed: String,
+    last_view: Option<MeltypeView>,
+    jp_confirmed: String,
+    jp_tail_seq: String,
+    was_en_or_mixed: bool,
+}
+
+impl PreeditMirror {
+    fn clear_tracking(&mut self) {
+        self.last_buf = PreeditBuffer::default();
+        self.typed_seq.clear();
+        self.is_english = false;
+        self.committed.clear();
+        self.last_view = None;
+        self.jp_confirmed.clear();
+        self.jp_tail_seq.clear();
+        self.was_en_or_mixed = false;
+        if let Some(ref host) = self.host {
+            reset_meltype_host(host);
+        }
+    }
 }
 
 pub struct MeltypeSessionPool {
     sessions: Mutex<HashMap<u64, PerSession>>,
     preedit_mirror: Mutex<PreeditMirror>,
+    stateless_host: Mutex<Option<MeltypeHost>>,
+    f6_host: Mutex<Option<MeltypeHost>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +147,8 @@ impl MeltypeSessionPool {
         Self {
             sessions: Mutex::new(HashMap::new()),
             preedit_mirror: Mutex::new(PreeditMirror::default()),
+            stateless_host: Mutex::new(None),
+            f6_host: Mutex::new(None),
         }
     }
 
@@ -267,41 +293,24 @@ impl MeltypeSessionPool {
     }
 
     fn with_stateless_host<T>(&self, f: impl FnOnce(&MeltypeHost) -> Result<T>) -> Result<T> {
-        let lib = MeltypeNativeLib::global()?;
-        let host = lib.create_host()?;
-        let _ = host.handle_json(
-            &serde_json::json!({
-                "version": 1,
-                "type": "JapaneseModeSelected",
-                "instance": "keybay-stateless",
-                "field": { "composing": false, "traits": [], "canRemove": false }
-            })
-            .to_string(),
-        );
-        f(&host)
+        let mut guard = self.stateless_host.lock().expect("stateless_host lock");
+        if guard.is_none() {
+            let lib = MeltypeNativeLib::global()?;
+            *guard = Some(lib.create_host()?);
+        }
+        let host = guard.as_ref().expect("stateless_host populated");
+        reset_meltype_host(host);
+        f(host)
     }
 
     fn eval_pure_jp_f6(&self, _host: &MeltypeHost, seq: &str) -> Result<(String, String)> {
-        let lib = MeltypeNativeLib::global()?;
-        let host = &lib.create_host()?;
-        let _ = host.handle_json(
-            &serde_json::json!({
-                "version": 1,
-                "type": "JapaneseModeSelected",
-                "instance": "keybay-stateless",
-                "field": { "composing": false, "traits": [], "canRemove": false }
-            })
-            .to_string(),
-        );
-        let _ = host.handle_json(
-            &serde_json::json!({
-                "version": 1,
-                "type": "JapaneseModeSelected",
-                "instance": "keybay-stateless",
-                "field": { "composing": false, "traits": [], "canRemove": false }
-            })
-            .to_string(),
-        );
+        let mut guard = self.f6_host.lock().expect("f6_host lock");
+        if guard.is_none() {
+            let lib = MeltypeNativeLib::global()?;
+            *guard = Some(lib.create_host()?);
+        }
+        let host = guard.as_ref().expect("f6_host populated");
+        reset_meltype_host(host);
         let mut last_view: Option<MeltypeView> = None;
         let mut committed = String::new();
         for ch in seq.chars() {
@@ -396,6 +405,72 @@ impl MeltypeSessionPool {
         })
     }
 
+    fn apply_mirror_char(&self, mirror: &mut PreeditMirror, added: &str, was_empty: bool) -> Result<(String, String, bool)> {
+        if mirror.host.is_none() {
+            let lib = MeltypeNativeLib::global()?;
+            let host = lib.create_host()?;
+            reset_meltype_host(&host);
+            mirror.host = Some(host);
+        }
+        if was_empty {
+            mirror.clear_tracking();
+        }
+        let host = mirror.host.as_ref().expect("mirror host populated");
+        for ch in added.chars() {
+            let vk = if ch == ' ' { 0x20 } else { 0 };
+            let ev = serde_json::json!({
+                "version": 1,
+                "type": "KeyPressed",
+                "instance": "keybay-stateless",
+                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                "key": { "vk": vk, "ch": ch as u32, "shift": ch.is_ascii_uppercase(), "ctrl": false, "alt": false, "command": false }
+            });
+            let raw = host.handle_json(&ev.to_string())?;
+            if let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw) {
+                for c in out.result.commits {
+                    mirror.committed.push_str(&c.text);
+                }
+                if out.result.view.is_some() {
+                    mirror.last_view = out.result.view;
+                }
+            }
+        }
+        mirror.typed_seq.push_str(added);
+
+        if let Some(ref v) = mirror.last_view
+            && v.typed_keys.is_none()
+            && v.text.is_ascii()
+            && v.text.chars().count() >= 2
+        {
+            mirror.was_en_or_mixed = true;
+            return Ok((format!("{}{}", mirror.committed, v.text), String::new(), true));
+        }
+
+        if let Some(ref v) = mirror.last_view
+            && let Some(mixed) =
+                self.split_mixed_jp_en_reading(host, &mirror.typed_seq, &mirror.committed, &v.text)?
+        {
+            mirror.was_en_or_mixed = true;
+            mirror.jp_confirmed = mixed.0.clone();
+            mirror.jp_tail_seq = mixed.1.clone();
+            return Ok((mixed.0, mixed.1, false));
+        }
+
+        if !mirror.was_en_or_mixed && mirror.committed.is_empty() {
+            mirror.jp_tail_seq.push_str(added);
+            let (delta_conf, next_tail) = self.eval_pure_jp_f6(host, &mirror.jp_tail_seq)?;
+            mirror.jp_confirmed.push_str(&delta_conf);
+            mirror.jp_tail_seq = next_tail.clone();
+            return Ok((mirror.jp_confirmed.clone(), next_tail, false));
+        }
+
+        let (confirmed, pending_raw) = self.eval_pure_jp_f6(host, &mirror.typed_seq)?;
+        mirror.was_en_or_mixed = false;
+        mirror.jp_confirmed = confirmed.clone();
+        mirror.jp_tail_seq = pending_raw.clone();
+        Ok((confirmed, pending_raw, false))
+    }
+
     fn split_mixed_jp_en_reading(
         &self,
         host: &MeltypeHost,
@@ -447,11 +522,11 @@ impl MeltypeSessionPool {
         let mut next = state.clone();
         match op {
             PreeditOp::Clear => {
-                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
                 return Ok(PreeditBuffer::default());
             }
             PreeditOp::CommitRaw => {
-                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
                 if next.raw.is_empty() {
                     return Ok(next);
                 }
@@ -466,7 +541,7 @@ impl MeltypeSessionPool {
                 return Ok(next);
             }
             PreeditOp::MoveCursor(delta) => {
-                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
                 if !next.raw.is_empty() {
                     let flushed = if next.raw == "n" {
                         "ん".to_string()
@@ -485,11 +560,26 @@ impl MeltypeSessionPool {
                 let in_sync = *state == mirror.last_buf && !mirror.typed_seq.is_empty();
                 if !next.raw.is_empty() {
                     next.raw.pop();
-                    if in_sync {
+                    if in_sync && !mirror.jp_tail_seq.is_empty() && !mirror.was_en_or_mixed {
                         mirror.typed_seq.pop();
+                        mirror.jp_tail_seq.pop();
+                        if let Some(ref host) = mirror.host {
+                            let bs = serde_json::json!({
+                                "version": 1,
+                                "type": "KeyPressed",
+                                "instance": "keybay-stateless",
+                                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                                "key": { "vk": 0x08, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+                            });
+                            if let Ok(raw) = host.handle_json(&bs.to_string())
+                                && let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw)
+                            {
+                                mirror.last_view = out.result.view;
+                            }
+                        }
                         mirror.last_buf = next.clone();
                     } else {
-                        *mirror = PreeditMirror::default();
+                        mirror.clear_tracking();
                     }
                     return Ok(next);
                 }
@@ -501,15 +591,29 @@ impl MeltypeSessionPool {
                     next.cursor_char = remove_idx;
                     if in_sync && mirror.is_english {
                         mirror.typed_seq.pop();
+                        if let Some(ref host) = mirror.host {
+                            let bs = serde_json::json!({
+                                "version": 1,
+                                "type": "KeyPressed",
+                                "instance": "keybay-stateless",
+                                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                                "key": { "vk": 0x08, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+                            });
+                            if let Ok(raw) = host.handle_json(&bs.to_string())
+                                && let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw)
+                            {
+                                mirror.last_view = out.result.view;
+                            }
+                        }
                         mirror.last_buf = next.clone();
                     } else {
-                        *mirror = PreeditMirror::default();
+                        mirror.clear_tracking();
                     }
                 }
                 return Ok(next);
             }
             PreeditOp::Delete => {
-                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
                 if !next.raw.is_empty() {
                     let flushed = if next.raw == "n" {
                         "ん".to_string()
@@ -532,7 +636,7 @@ impl MeltypeSessionPool {
                     return Ok(next);
                 }
                 if !s.is_ascii() {
-                    *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                    self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
                     if !next.raw.is_empty() {
                         let flushed = if next.raw == "n" {
                             "ん".to_string()
@@ -546,35 +650,34 @@ impl MeltypeSessionPool {
                     return Ok(next);
                 }
 
-                let (use_mirror, seq) = {
+                let (use_mirror, was_empty, fallback_seq) = {
                     let mirror = self.preedit_mirror.lock().expect("mirror lock");
                     let at_end = state.cursor_char >= state.text.chars().count();
                     let was_empty = state.text.is_empty() && state.raw.is_empty();
                     if was_empty {
-                        (true, s.clone())
+                        (true, true, String::new())
                     } else if at_end && *state == mirror.last_buf && !mirror.typed_seq.is_empty() {
-                        (true, format!("{}{}", mirror.typed_seq, s))
+                        (true, false, String::new())
                     } else {
-                        (false, format!("{}{}", next.raw, s))
+                        (false, false, format!("{}{}", next.raw, s))
                     }
                 };
 
                 if use_mirror {
-                    let (confirmed, pending_raw, is_en) = self.eval_meltype_romaji_seq(&seq)?;
+                    let mut mirror = self.preedit_mirror.lock().expect("mirror lock");
+                    let (confirmed, pending_raw, is_en) = self.apply_mirror_char(&mut mirror, &s, was_empty)?;
                     let res = PreeditBuffer {
                         raw: pending_raw,
                         cursor_char: confirmed.chars().count(),
                         text: confirmed,
                     };
-                    let mut mirror = self.preedit_mirror.lock().expect("mirror lock");
                     mirror.last_buf = res.clone();
-                    mirror.typed_seq = seq;
                     mirror.is_english = is_en;
                     return Ok(res);
                 }
 
-                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
-                let (confirmed, pending_raw, _) = self.eval_meltype_romaji_seq(&seq)?;
+                self.preedit_mirror.lock().expect("mirror lock").clear_tracking();
+                let (confirmed, pending_raw, _) = self.eval_meltype_romaji_seq(&fallback_seq)?;
                 if !confirmed.is_empty() {
                     splice_text_at_cursor(&mut next, &confirmed);
                 }
@@ -1701,6 +1804,28 @@ fn apply_meltype_output(
         },
         deletion_range,
     }
+}
+
+fn reset_meltype_host(host: &MeltypeHost) {
+    for _ in 0..2 {
+        let esc = serde_json::json!({
+            "version": 1,
+            "type": "KeyPressed",
+            "instance": "keybay-stateless",
+            "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+            "key": { "vk": 0x1B, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+        });
+        let _ = host.handle_json(&esc.to_string());
+    }
+    let _ = host.handle_json(
+        &serde_json::json!({
+            "version": 1,
+            "type": "JapaneseModeSelected",
+            "instance": "keybay-stateless",
+            "field": { "composing": false, "traits": [], "canRemove": false }
+        })
+        .to_string(),
+    );
 }
 
 #[cfg(test)]

@@ -665,8 +665,10 @@ fn apply_meltype_output(
     } else {
         None
     };
-    state.aux_up_text = None;
-    state.aux_down_text = None;
+    state.reading_preview = None;
+    state.typed_keys = None;
+    state.prompt_hint = None;
+    state.candidate_meaning = None;
 
     let mut commit_buf = String::new();
     let mut deletion_range: Option<DeletionRange> = None;
@@ -762,20 +764,21 @@ fn apply_meltype_output(
             state.page_size = 9;
             state.candidate_paging = None;
 
-            let mut aux_parts = Vec::new();
-            if let Some(tk) = view.typed_keys
-                && !tk.is_empty()
-            {
-                aux_parts.push(tk);
-            }
+            state.typed_keys = view.typed_keys.filter(|s| !s.is_empty());
+            let mut hint_parts = Vec::new();
             if let Some(sp) = view.spelling_suggestion
                 && !sp.is_empty()
             {
-                aux_parts.push(sp);
+                hint_parts.push(sp);
             }
             if !view.hint.is_empty() {
-                aux_parts.push(view.hint);
+                hint_parts.push(view.hint);
             }
+            state.prompt_hint = if hint_parts.is_empty() {
+                None
+            } else {
+                Some(hint_parts.join("　"))
+            };
 
             if let Some(cands) = view.candidates
                 && !cands.items.is_empty()
@@ -812,15 +815,7 @@ fn apply_meltype_output(
                     numbered: Some(cands.numbered),
                 });
 
-                if let Some(meaning) = cands.selected_meaning
-                    && !meaning.is_empty()
-                {
-                    aux_parts.push(meaning);
-                }
-            }
-
-            if !aux_parts.is_empty() {
-                state.aux_down_text = Some(aux_parts.join("　"));
+                state.candidate_meaning = cands.selected_meaning.filter(|m| !m.is_empty());
             }
         }
     }
@@ -913,8 +908,10 @@ mod tests {
             selected_candidate: Vec::new(),
             page_size: 9,
             candidate_paging: None,
-            aux_up_text: None,
-            aux_down_text: None,
+            reading_preview: None,
+            typed_keys: None,
+            prompt_hint: None,
+            candidate_meaning: None,
             mode_popup_ms: None,
             surrounding_text: None,
             surrounding_cursor: 0,

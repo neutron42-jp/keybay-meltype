@@ -27,11 +27,23 @@ fn opt(value: &str, label: &str) -> SelectOption {
     }
 }
 
+fn meltype_field_scope(key: &str) -> Option<String> {
+    if matches!(
+        key,
+        "RomajiTable" | "LearningEnabled" | "ContextualLearning" | "SnippetMark"
+    ) {
+        Some("module".to_string())
+    } else {
+        None
+    }
+}
+
 fn toggle_field(key: &str, label: &str, cat: &str, desc: &str, default: bool) -> ConfigField {
     ConfigField {
         key: key.to_string(),
         label: label.to_string(),
         description: Some(format!("[{cat}] {desc}")),
+        scope: meltype_field_scope(key),
         spec: ConfigFieldKind::Toggle { default },
     }
 }
@@ -53,6 +65,7 @@ fn select_field(
         key: key.to_string(),
         label: label.to_string(),
         description: Some(format!("[{cat}] {desc}")),
+        scope: meltype_field_scope(key),
         spec: ConfigFieldKind::Select {
             options,
             default: safe_default,
@@ -65,6 +78,7 @@ fn text_field(key: &str, label: &str, cat: &str, desc: &str, default: String) ->
         key: key.to_string(),
         label: label.to_string(),
         description: Some(format!("[{cat}] {desc}")),
+        scope: meltype_field_scope(key),
         spec: ConfigFieldKind::Text { default },
     }
 }
@@ -517,16 +531,19 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             description: Some(
                 "Verify libMeltypeNative.so, Mozc helper, Zenzai llama-server/model, and data folder".into(),
             ),
+            scope: Some("module".into()),
         },
         CustomAction {
             id: "open_data_dir".into(),
             label: "Open Meltype Data Folder".into(),
             description: Some("Open ~/.local/share/Meltype in file manager".into()),
+            scope: Some("module".into()),
         },
         CustomAction {
             id: "edit_userdict".into(),
             label: "Edit User Dictionary (userdict.txt)".into(),
             description: Some("Create if missing and open ~/.local/share/Meltype/userdict.txt".into()),
+            scope: Some("module".into()),
         },
         CustomAction {
             id: "edit_romaji_table".into(),
@@ -534,6 +551,7 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             description: Some(
                 "Create if missing and open ~/.local/share/Meltype/dictionaries/romaji.txt".into(),
             ),
+            scope: Some("module".into()),
         },
         CustomAction {
             id: "reset_learning".into(),
@@ -541,6 +559,7 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             description: Some(
                 "Back up and clear conversions.json, languages.json, translations.json, and phrases.txt".into(),
             ),
+            scope: Some("module".into()),
         },
     ];
 

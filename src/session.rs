@@ -715,20 +715,23 @@ impl MeltypeSessionPool {
 
         let full_reading: String = req.segments.iter().map(|s| s.reading.as_str()).collect();
         if full_reading.is_ascii() {
-            let segment_candidates: Vec<Vec<Candidate>> = req
-                .segments
-                .iter()
-                .map(|seg| {
-                    vec![Candidate {
-                        text: seg.reading.clone(),
-                        reading: seg.reading.clone(),
-                        comment: None,
-                        source: "meltype".into(),
-                        score: 1.0,
-                        id: Some(0),
-                    }]
-                })
-                .collect();
+            let segment_candidates: Vec<Vec<Candidate>> = if req.is_suggest {
+                vec![Vec::new(); req.segments.len()]
+            } else {
+                req.segments
+                    .iter()
+                    .map(|seg| {
+                        vec![Candidate {
+                            text: seg.reading.clone(),
+                            reading: seg.reading.clone(),
+                            comment: None,
+                            source: "meltype".into(),
+                            score: 1.0,
+                            id: Some(0),
+                        }]
+                    })
+                    .collect()
+            };
             return Ok(ConvertOutput {
                 segment_candidates,
                 preedit_spans: if req.is_suggest {

@@ -244,16 +244,6 @@ fn dispatch_call(
             })?)
         }
         "on_commit" => Ok("{}".to_string()),
-        "uses_stateful_session" => {
-            #[derive(Deserialize)]
-            struct Req {
-                context: SessionIntentContextOwned,
-            }
-            let req: Req = serde_json::from_str(input_json)?;
-            let stateful = req.context.preedit_id == "meltype.preedit"
-                && req.context.segmenter_id == "meltype.segmenter";
-            Ok(serde_json::json!({ "stateful": stateful }).to_string())
-        }
         "handle_session_intent" => {
             #[derive(Deserialize)]
             struct Req {
@@ -279,23 +269,6 @@ fn dispatch_call(
                 outcome,
                 state: req.state,
             })?)
-        }
-        "extract_editable_reading" => {
-            #[derive(Deserialize)]
-            struct Req {
-                session_id: u64,
-                state: SessionState,
-                context: SessionIntentContextOwned,
-            }
-            let req: Req = serde_json::from_str(input_json)?;
-            let reading = if req.context.preedit_id == "meltype.preedit"
-                && req.context.segmenter_id == "meltype.segmenter"
-            {
-                pool.extract_editable_reading(req.session_id, &req.state)?
-            } else {
-                None
-            };
-            Ok(serde_json::json!({ "reading": reading }).to_string())
         }
         "reset_session" => {
             #[derive(Deserialize)]

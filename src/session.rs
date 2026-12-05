@@ -256,52 +256,6 @@ impl MeltypeSessionPool {
         Ok(apply_meltype_output(sess, state, parsed))
     }
 
-    /// Extract editable hiragana reading from the current active Meltype composition via F6.
-    pub fn extract_editable_reading(
-        &self,
-        session_id: u64,
-        state: &SessionState,
-    ) -> Result<Option<String>> {
-        if state.preedit.text.is_empty()
-            || state.mode == InputMode::Direct
-            || state.preedit.text.is_ascii()
-        {
-            return Ok(None);
-        }
-        let mut guard = self.sessions.lock().expect("meltype sessions lock");
-        let Some(sess) = guard.get_mut(&session_id) else {
-            return Ok(None);
-        };
-        let f6 = serde_json::json!({
-            "version": 1,
-            "type": "KeyPressed",
-            "instance": "keybay",
-            "field": { "composing": true, "traits": [], "canRemove": false },
-            "key": { "vk": 0x75, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
-        });
-        let raw = sess.host.handle_json(&f6.to_string())?;
-        let parsed: MeltypeOutput = serde_json::from_str(&raw)?;
-        let reading = parsed
-            .result
-            .view
-            .map(|v| v.text)
-            .filter(|t| !t.is_empty());
-
-        if reading.is_some() {
-            let reset_req = serde_json::json!({
-                "version": 1,
-                "type": "CommitRequested",
-                "instance": "keybay",
-                "field": { "composing": sess.preedit_visible, "traits": [], "canRemove": false },
-                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
-            });
-            let _ = sess.host.handle_json(&reset_req.to_string());
-            sess.preedit_visible = false;
-            sess.shift_held = false;
-        }
-        Ok(reading)
-    }
-
     /// Fallback stateless candidate conversion when used alongside external Preedit/Segmenter slots.
     pub fn convert_segments_stateless(&self, segments: &[Segment]) -> Result<Vec<Vec<Candidate>>> {
         let lib = MeltypeNativeLib::global()?;
@@ -848,7 +802,7 @@ fn apply_meltype_output(
                 state.segment_candidates[active] = list;
                 state.selected_candidate[active] = selected_idx;
                 state.candidate_paging = Some(CandidatePagingInfo {
-                    total_count: Some(total as u32),
+                    total_count: None,
                     page_offset: 0,
                     has_prev: None,
                     has_next: None,
@@ -962,7 +916,6 @@ mod tests {
             aux_up_text: None,
             aux_down_text: None,
             mode_popup_ms: None,
-            correction_active: false,
             surrounding_text: None,
             surrounding_cursor: 0,
             surrounding_anchor: 0,
@@ -1040,20 +993,6 @@ mod tests {
             "expected multi-clause stateless conversion to preserve full segment, got {:?}",
             stateless_multi[0].iter().map(|c| &c.text).collect::<Vec<_>>()
         );
-
-        // 4) extract_editable_reading returns None for pure ASCII English preedit, and hiragana for converted Japanese.
-        assert_eq!(pool.extract_editable_reading(7001, &st).unwrap(), None);
-        pool.reset_session(7001).unwrap();
-        st.clear_composition();
-        for ch in ['n', 'i', 'h', 'o', 'n', 'g', 'o'] {
-            let s = ch.to_string();
-            pool.handle_intent(7001, &mut st, &Intent::RawKey { key: key_ev(ch as u32, &s) })
-                .unwrap();
-        }
-        pool.handle_intent(7001, &mut st, &Intent::StartConvert)
-            .unwrap();
-        let extracted = pool.extract_editable_reading(7001, &st).unwrap();
-        assert_eq!(extracted.as_deref(), Some("にほんご"));
 
         pool.close_session(7001);
     }

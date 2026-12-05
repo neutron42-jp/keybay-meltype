@@ -62,12 +62,12 @@ export function apply(ctx: HostContext): LayoutPlugin {
         layoutMode,
         preeditMode,
         labelStyle: 'backend',
-        showAuxUp: false,
+        showAuxUp: true,
         showAuxDown: true,
         showModePopup,
         fallbackPopupMs: fallbackMs,
         showSegmentFallback: true,
-        pagedHeader: false,
+        pagedHeader: true,
       });
     },
   };

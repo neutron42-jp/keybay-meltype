@@ -5,12 +5,13 @@ use anyhow::Result;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
+use crate::config::{load_meltype_config_json, meltype_config_path};
 use crate::keys::{alt_vk, is_shift_keysym, resolve_vk_and_char};
 use crate::native::{MeltypeHost, MeltypeNativeLib};
 use crate::types::{
-    Candidate, CandidatePagingInfo, DeletionRange, InputMode, Intent, PreeditBuffer,
-    RawKeyEvent, Segment, SessionIntentOutcome, SessionPhase, SessionState, StyledSpan,
-    TranslitTarget,
+    Candidate, CandidatePagingInfo, CommittedSegment, ConvertOutput, ConvertRequest,
+    DeletionRange, InputMode, Intent, PreeditBuffer, PreeditOp, RawKeyEvent, ReadingPreview,
+    Segment, SessionIntentOutcome, SessionPhase, SessionState, StyledSpan, TranslitTarget,
 };
 
 struct PerSession {
@@ -22,8 +23,17 @@ struct PerSession {
     preedit_visible: bool,
 }
 
+#[derive(Default)]
+struct PreeditMirror {
+    last_buf: PreeditBuffer,
+    typed_seq: String,
+    is_english: bool,
+}
+
 pub struct MeltypeSessionPool {
     sessions: Mutex<HashMap<u64, PerSession>>,
+    preedit_mirror: Mutex<PreeditMirror>,
+    stateless_host: Mutex<Option<MeltypeHost>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +123,8 @@ impl MeltypeSessionPool {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            preedit_mirror: Mutex::new(PreeditMirror::default()),
+            stateless_host: Mutex::new(None),
         }
     }
 
@@ -256,92 +268,777 @@ impl MeltypeSessionPool {
         Ok(apply_meltype_output(sess, state, parsed))
     }
 
-    /// Fallback stateless candidate conversion when used alongside external Preedit/Segmenter slots.
-    pub fn convert_segments_stateless(&self, segments: &[Segment]) -> Result<Vec<Vec<Candidate>>> {
-        let lib = MeltypeNativeLib::global()?;
-        let host = lib.create_host()?;
-        let mut all = Vec::with_capacity(segments.len());
-        let jp = serde_json::json!({
-            "version": 1,
-            "type": "JapaneseModeSelected",
-            "instance": "keybay-stateless",
-            "field": { "composing": false, "traits": [], "canRemove": false }
-        });
-        let _ = host.handle_json(&jp.to_string());
+    fn with_stateless_host<T>(&self, f: impl FnOnce(&MeltypeHost) -> Result<T>) -> Result<T> {
+        let mut guard = self.stateless_host.lock().expect("meltype host lock");
+        if guard.is_none() {
+            let lib = MeltypeNativeLib::global()?;
+            *guard = Some(lib.create_host()?);
+        }
+        let host = guard.as_ref().expect("host initialized");
+        let _ = host.handle_json(
+            &serde_json::json!({
+                "version": 1,
+                "type": "CommitRequested",
+                "instance": "keybay-stateless",
+                "field": { "composing": true, "traits": [], "canRemove": false },
+                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
+            })
+            .to_string(),
+        );
+        let _ = host.handle_json(
+            &serde_json::json!({
+                "version": 1,
+                "type": "JapaneseModeSelected",
+                "instance": "keybay-stateless",
+                "field": { "composing": false, "traits": [], "canRemove": false }
+            })
+            .to_string(),
+        );
+        let res = f(host);
+        let _ = host.handle_json(
+            &serde_json::json!({
+                "version": 1,
+                "type": "CommitRequested",
+                "instance": "keybay-stateless",
+                "field": { "composing": true, "traits": [], "canRemove": false },
+                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
+            })
+            .to_string(),
+        );
+        res
+    }
 
-        for seg in segments {
-            let mut list = Vec::new();
-            // Method 2 reconversion: pass selection reading + vk Convert (0x1C), zero romaji tables needed.
+    fn eval_meltype_romaji_seq(&self, seq: &str) -> Result<(String, String, bool)> {
+        self.with_stateless_host(|host| {
+            let mut last_view: Option<MeltypeView> = None;
+            let mut committed = String::new();
+            for ch in seq.chars() {
+                let vk = if ch == ' ' { 0x20 } else { 0 };
+                let ev = serde_json::json!({
+                    "version": 1,
+                    "type": "KeyPressed",
+                    "instance": "keybay-stateless",
+                    "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                    "key": { "vk": vk, "ch": ch as u32, "shift": false, "ctrl": false, "alt": false, "command": false }
+                });
+                let raw = host.handle_json(&ev.to_string())?;
+                if let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw) {
+                    for c in out.result.commits {
+                        committed.push_str(&c.text);
+                    }
+                    if out.result.view.is_some() {
+                        last_view = out.result.view;
+                    }
+                }
+            }
+
+            if let Some(ref v) = last_view
+                && v.typed_keys.is_none()
+                && v.text.is_ascii()
+                && v.text.chars().count() >= 2
+            {
+                return Ok((format!("{committed}{}", v.text), String::new(), true));
+            }
+
+            let f6 = serde_json::json!({
+                "version": 1,
+                "type": "KeyPressed",
+                "instance": "keybay-stateless",
+                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                "key": { "vk": 0x75, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+            });
+            let f6_raw = host.handle_json(&f6.to_string())?;
+            let f6_out: MeltypeOutput = serde_json::from_str(&f6_raw)?;
+            let view_text = f6_out
+                .result
+                .view
+                .map(|v| v.text)
+                .or_else(|| last_view.map(|v| v.text))
+                .unwrap_or_default();
+
+            let combined = format!("{committed}{view_text}");
+            let (mut confirmed, mut pending_raw) = split_confirmed_and_pending_ascii(&combined);
+            if pending_raw.is_empty()
+                && confirmed.ends_with('ん')
+                && seq.ends_with('n')
+                && !seq.ends_with("nn")
+            {
+                confirmed.pop();
+                pending_raw.push('n');
+            }
+            Ok((confirmed, pending_raw, false))
+        })
+    }
+
+    /// Open-pipeline `PreeditSlot::apply_edit`: uses Meltype's romaji rules and automatic
+    /// EN/JP word detection while keeping `PreeditBuffer` editable for any Segmenter/Converter.
+    pub fn apply_preedit_edit(&self, state: &PreeditBuffer, op: PreeditOp) -> Result<PreeditBuffer> {
+        let mut next = state.clone();
+        match op {
+            PreeditOp::Clear => {
+                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                return Ok(PreeditBuffer::default());
+            }
+            PreeditOp::CommitRaw => {
+                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                if next.raw.is_empty() {
+                    return Ok(next);
+                }
+                let flushed = if next.raw == "n" {
+                    "ん".to_string()
+                } else {
+                    let (conf, rest, _) = self.eval_meltype_romaji_seq(&next.raw)?;
+                    format!("{conf}{rest}")
+                };
+                splice_text_at_cursor(&mut next, &flushed);
+                next.raw.clear();
+                return Ok(next);
+            }
+            PreeditOp::MoveCursor(delta) => {
+                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                if !next.raw.is_empty() {
+                    let flushed = if next.raw == "n" {
+                        "ん".to_string()
+                    } else {
+                        next.raw.clone()
+                    };
+                    splice_text_at_cursor(&mut next, &flushed);
+                    next.raw.clear();
+                }
+                let max = next.text.chars().count() as isize;
+                next.cursor_char = (next.cursor_char as isize + delta as isize).clamp(0, max) as usize;
+                return Ok(next);
+            }
+            PreeditOp::Backspace => {
+                let mut mirror = self.preedit_mirror.lock().expect("mirror lock");
+                let in_sync = *state == mirror.last_buf && !mirror.typed_seq.is_empty();
+                if !next.raw.is_empty() {
+                    next.raw.pop();
+                    if in_sync {
+                        mirror.typed_seq.pop();
+                        mirror.last_buf = next.clone();
+                    } else {
+                        *mirror = PreeditMirror::default();
+                    }
+                    return Ok(next);
+                }
+                if next.cursor_char > 0 {
+                    let remove_idx = next.cursor_char - 1;
+                    let byte_start = char_to_byte_idx(&next.text, remove_idx);
+                    let byte_end = char_to_byte_idx(&next.text, next.cursor_char);
+                    next.text.replace_range(byte_start..byte_end, "");
+                    next.cursor_char = remove_idx;
+                    if in_sync && mirror.is_english {
+                        mirror.typed_seq.pop();
+                        mirror.last_buf = next.clone();
+                    } else {
+                        *mirror = PreeditMirror::default();
+                    }
+                }
+                return Ok(next);
+            }
+            PreeditOp::Delete => {
+                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                if !next.raw.is_empty() {
+                    let flushed = if next.raw == "n" {
+                        "ん".to_string()
+                    } else {
+                        next.raw.clone()
+                    };
+                    splice_text_at_cursor(&mut next, &flushed);
+                    next.raw.clear();
+                }
+                let len = next.text.chars().count();
+                if next.cursor_char < len {
+                    let byte_start = char_to_byte_idx(&next.text, next.cursor_char);
+                    let byte_end = char_to_byte_idx(&next.text, next.cursor_char + 1);
+                    next.text.replace_range(byte_start..byte_end, "");
+                }
+                return Ok(next);
+            }
+            PreeditOp::InsertChar(s) => {
+                if s.is_empty() {
+                    return Ok(next);
+                }
+                if !s.is_ascii() {
+                    *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                    if !next.raw.is_empty() {
+                        let flushed = if next.raw == "n" {
+                            "ん".to_string()
+                        } else {
+                            next.raw.clone()
+                        };
+                        splice_text_at_cursor(&mut next, &flushed);
+                        next.raw.clear();
+                    }
+                    splice_text_at_cursor(&mut next, &s);
+                    return Ok(next);
+                }
+
+                let (use_mirror, seq) = {
+                    let mirror = self.preedit_mirror.lock().expect("mirror lock");
+                    let at_end = state.cursor_char >= state.text.chars().count();
+                    let was_empty = state.text.is_empty() && state.raw.is_empty();
+                    if was_empty {
+                        (true, s.clone())
+                    } else if at_end && *state == mirror.last_buf && !mirror.typed_seq.is_empty() {
+                        (true, format!("{}{}", mirror.typed_seq, s))
+                    } else {
+                        (false, format!("{}{}", next.raw, s))
+                    }
+                };
+
+                if use_mirror {
+                    let (confirmed, pending_raw, is_en) = self.eval_meltype_romaji_seq(&seq)?;
+                    let res = PreeditBuffer {
+                        raw: pending_raw,
+                        cursor_char: confirmed.chars().count(),
+                        text: confirmed,
+                    };
+                    let mut mirror = self.preedit_mirror.lock().expect("mirror lock");
+                    mirror.last_buf = res.clone();
+                    mirror.typed_seq = seq;
+                    mirror.is_english = is_en;
+                    return Ok(res);
+                }
+
+                *self.preedit_mirror.lock().expect("mirror lock") = PreeditMirror::default();
+                let (confirmed, pending_raw, _) = self.eval_meltype_romaji_seq(&seq)?;
+                if !confirmed.is_empty() {
+                    splice_text_at_cursor(&mut next, &confirmed);
+                }
+                next.raw = pending_raw;
+                return Ok(next);
+            }
+        }
+    }
+
+    fn run_method2_clauses(
+        &self,
+        selection: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<(String, Vec<ClauseData>, Option<String>, Option<String>)> {
+        self.with_stateless_host(|host| {
             let conv = serde_json::json!({
                 "version": 1,
                 "type": "KeyPressed",
                 "instance": "keybay-stateless",
                 "field": {
-                    "before": "",
-                    "after": "",
-                    "selection": seg.reading,
+                    "before": before,
+                    "after": after,
+                    "selection": selection,
                     "composing": false,
                     "traits": [],
                     "canRemove": false
                 },
                 "key": { "vk": 0x1C, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
             });
-            if let Ok(raw) = host.handle_json(&conv.to_string())
-                && let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw)
-                && let Some(view) = out.result.view
-            {
-                let (prefix, suffix) = if view.clauses.len() > 1 {
-                    let sel = (view.selected_clause.max(0) as usize).min(view.clauses.len() - 1);
-                    (view.clauses[..sel].concat(), view.clauses[sel + 1..].concat())
-                } else {
-                    (String::new(), String::new())
-                };
-                if let Some(cands) = view.candidates {
-                    for (idx, text) in cands.items.into_iter().enumerate() {
-                        let note = cands.notes.get(idx).and_then(|n| n.clone());
-                        list.push(Candidate {
-                            text: format!("{prefix}{text}{suffix}"),
-                            reading: seg.reading.clone(),
-                            comment: note,
-                            source: "meltype".into(),
-                            score: 1.0 - (idx as f32 * 0.01),
-                            id: Some(idx as i32),
-                        });
-                    }
-                } else if !view.text.is_empty() {
-                    list.push(Candidate {
-                        text: view.text,
-                        reading: seg.reading.clone(),
-                        comment: None,
-                        source: "meltype".into(),
-                        score: 0.9,
-                        id: None,
+            let raw = host.handle_json(&conv.to_string())?;
+            let out: MeltypeOutput = serde_json::from_str(&raw)?;
+            let Some(first_view) = out.result.view else {
+                return Ok((selection.to_string(), Vec::new(), None, None));
+            };
+
+            let live_surface = if first_view.text.is_empty() {
+                selection.to_string()
+            } else {
+                first_view.text.clone()
+            };
+            let hint = if first_view.hint.is_empty() {
+                None
+            } else {
+                Some(first_view.hint.clone())
+            };
+            let spelling = first_view
+                .spelling_suggestion
+                .clone()
+                .filter(|s| !s.is_empty());
+
+            let clause_count = first_view.clauses.len().max(1);
+            let mut clauses = Vec::with_capacity(clause_count);
+            let mut cur_view = Some(first_view);
+
+            for i in 0..clause_count {
+                if let Some(v) = cur_view.take() {
+                    let clause_surface = v.clauses.get(i).cloned().unwrap_or_else(|| v.text.clone());
+                    let cands = v.candidates.unwrap_or(MeltypeCandidates {
+                        items: Vec::new(),
+                        notes: Vec::new(),
+                        numbered: true,
+                        selected: 0,
+                        selected_meaning: None,
                     });
+                    clauses.push(ClauseData {
+                        surface: clause_surface,
+                        cands,
+                    });
+                }
+                if i + 1 < clause_count {
+                    let right = serde_json::json!({
+                        "version": 1,
+                        "type": "KeyPressed",
+                        "instance": "keybay-stateless",
+                        "field": { "before": before, "after": after, "composing": true, "traits": [], "canRemove": false },
+                        "key": { "vk": 0x27, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+                    });
+                    if let Ok(r_raw) = host.handle_json(&right.to_string())
+                        && let Ok(r_out) = serde_json::from_str::<MeltypeOutput>(&r_raw)
+                    {
+                        cur_view = r_out.result.view;
+                    }
                 }
             }
 
-            if list.is_empty() {
-                list.push(Candidate {
-                    text: seg.reading.clone(),
-                    reading: seg.reading.clone(),
-                    comment: None,
-                    source: "meltype".into(),
-                    score: 0.1,
-                    id: None,
+            Ok((live_surface, clauses, hint, spelling))
+        })
+    }
+
+    /// Open-pipeline `SegmenterSlot::segment`: splits un-locked tail using Meltype's
+    /// Method 2 clause boundaries and recovers each clause's exact hiragana reading span.
+    pub fn segment_text(
+        &self,
+        text: &str,
+        _cursor_byte: usize,
+        locked_splits: &[usize],
+    ) -> Result<Vec<Segment>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut valid_splits: Vec<usize> = locked_splits
+            .iter()
+            .copied()
+            .filter(|&b| b > 0 && b < text.len() && text.is_char_boundary(b))
+            .collect();
+        valid_splits.sort_unstable();
+        valid_splits.dedup();
+
+        let mut segments = Vec::new();
+        let mut offset = 0usize;
+        for split in valid_splits {
+            segments.push(Segment {
+                reading: text[offset..split].to_string(),
+                start_byte: offset,
+                end_byte: split,
+                locked: true,
+            });
+            offset = split;
+        }
+        let tail = &text[offset..];
+        if tail.is_empty() {
+            return Ok(segments);
+        }
+        if tail.is_ascii() {
+            segments.push(Segment {
+                reading: tail.to_string(),
+                start_byte: offset,
+                end_byte: text.len(),
+                locked: false,
+            });
+            return Ok(segments);
+        }
+
+        let (_, clauses, _, _) = self.run_method2_clauses(tail, "", "")?;
+        if clauses.len() <= 1 {
+            segments.push(Segment {
+                reading: tail.to_string(),
+                start_byte: offset,
+                end_byte: text.len(),
+                locked: false,
+            });
+            return Ok(segments);
+        }
+
+        let mut local_off = 0usize;
+        let mut matched_all = true;
+        for (idx, cl) in clauses.iter().enumerate() {
+            if idx + 1 == clauses.len() {
+                if local_off < tail.len() {
+                    segments.push(Segment {
+                        reading: tail[local_off..].to_string(),
+                        start_byte: offset + local_off,
+                        end_byte: text.len(),
+                        locked: false,
+                    });
+                } else {
+                    matched_all = false;
+                }
+                break;
+            }
+            let rem = &tail[local_off..];
+            let matched = cl
+                .cands
+                .items
+                .iter()
+                .filter(|item| {
+                    !item.is_empty()
+                        && item.len() < rem.len()
+                        && rem.starts_with(item.as_str())
+                        && item.chars().all(is_kana_reading_char)
+                })
+                .min_by_key(|item| item.len())
+                .cloned();
+            if let Some(m) = matched {
+                let len = m.len();
+                segments.push(Segment {
+                    reading: m,
+                    start_byte: offset + local_off,
+                    end_byte: offset + local_off + len,
+                    locked: false,
+                });
+                local_off += len;
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+
+        if !matched_all {
+            segments.retain(|s| s.locked);
+            segments.push(Segment {
+                reading: tail.to_string(),
+                start_byte: offset,
+                end_byte: text.len(),
+                locked: false,
+            });
+        }
+
+        Ok(segments)
+    }
+
+    /// Open-pipeline `ConverterSlot::convert`: preserves Meltype live conversion,
+    /// multi-clause conversion, candidate notes/meanings, numbered toggle, and EN pass-through.
+    pub fn convert_request(&self, req: &ConvertRequest) -> Result<ConvertOutput> {
+        if req.segments.is_empty() {
+            return Ok(ConvertOutput::default());
+        }
+
+        let full_reading: String = req.segments.iter().map(|s| s.reading.as_str()).collect();
+        if full_reading.is_ascii() {
+            let segment_candidates: Vec<Vec<Candidate>> = req
+                .segments
+                .iter()
+                .map(|seg| {
+                    vec![Candidate {
+                        text: seg.reading.clone(),
+                        reading: seg.reading.clone(),
+                        comment: None,
+                        source: "meltype".into(),
+                        score: 1.0,
+                        id: Some(0),
+                    }]
+                })
+                .collect();
+            return Ok(ConvertOutput {
+                segment_candidates,
+                preedit_spans: if req.is_suggest {
+                    Some(vec![StyledSpan {
+                        text: full_reading.clone(),
+                        highlight: false,
+                        underline: true,
+                    }])
+                } else {
+                    None
+                },
+                preedit_cursor_byte: if req.is_suggest {
+                    Some(full_reading.len())
+                } else {
+                    None
+                },
+                live_commit_text: if req.is_suggest {
+                    Some(full_reading)
+                } else {
+                    None
+                },
+                candidate_paging: if req.is_suggest {
+                    None
+                } else {
+                    Some(CandidatePagingInfo {
+                        numbered: Some(true),
+                        unfocused: false,
+                        ..Default::default()
+                    })
+                },
+                page_size: Some(9),
+                ..Default::default()
+            });
+        }
+
+        let (before, after) = match &req.surrounding_text {
+            Some(text) => {
+                let chars: Vec<char> = text.chars().collect();
+                let cur = (req.surrounding_cursor as usize).min(chars.len());
+                (
+                    chars[..cur].iter().collect::<String>(),
+                    chars[cur..].iter().collect::<String>(),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
+
+        let live_enabled = load_meltype_config_json(&meltype_config_path())
+            .and_then(|m| m.get("LiveConversion").and_then(|v| v.as_bool()))
+            .unwrap_or(true);
+
+        if req.is_suggest {
+            if !live_enabled {
+                return Ok(ConvertOutput {
+                    segment_candidates: vec![Vec::new(); req.segments.len()],
+                    page_size: Some(9),
+                    ..Default::default()
                 });
             }
-            all.push(list);
-            let reset = serde_json::json!({
-                "version": 1,
-                "type": "CommitRequested",
-                "instance": "keybay-stateless",
-                "field": { "composing": true, "traits": [], "canRemove": false },
-                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
+            let (live_surface, _, hint, spelling) =
+                self.run_method2_clauses(&full_reading, &before, &after)?;
+            let mut hint_parts = Vec::new();
+            if let Some(sp) = spelling {
+                hint_parts.push(sp);
+            }
+            if let Some(h) = hint {
+                hint_parts.push(h);
+            }
+            let prompt_hint = if hint_parts.is_empty() {
+                None
+            } else {
+                Some(hint_parts.join("　"))
+            };
+            return Ok(ConvertOutput {
+                segment_candidates: vec![Vec::new(); req.segments.len()],
+                preedit_spans: Some(vec![StyledSpan {
+                    text: live_surface.clone(),
+                    highlight: false,
+                    underline: true,
+                }]),
+                preedit_cursor_byte: Some(live_surface.len()),
+                live_commit_text: Some(live_surface),
+                reading_preview: Some(ReadingPreview {
+                    before: full_reading,
+                    focus: String::new(),
+                    after: String::new(),
+                }),
+                prompt_hint,
+                page_size: Some(9),
+                ..Default::default()
             });
-            let _ = host.handle_json(&reset.to_string());
         }
-        Ok(all)
+
+        let (_, clauses, hint, spelling) =
+            self.run_method2_clauses(&full_reading, &before, &after)?;
+        let mut all_cands = Vec::with_capacity(req.segments.len());
+        let mut active_numbered = true;
+        let mut active_meaning = None;
+
+        if clauses.len() == req.segments.len() {
+            for (i, cl) in clauses.into_iter().enumerate() {
+                let seg = &req.segments[i];
+                let list = build_meltype_clause_candidates(&cl.cands, &cl.surface, &seg.reading);
+                if i == req.active_segment {
+                    active_numbered = cl.cands.numbered;
+                    active_meaning = cl.cands.selected_meaning.filter(|m| !m.is_empty());
+                }
+                all_cands.push(list);
+            }
+        } else {
+            let mut ctx_before = before;
+            for (i, seg) in req.segments.iter().enumerate() {
+                let (surf, seg_clauses, _, _) =
+                    self.run_method2_clauses(&seg.reading, &ctx_before, &after)?;
+                let mut list = Vec::new();
+                if seg_clauses.len() <= 1 {
+                    if let Some(cl) = seg_clauses.into_iter().next() {
+                        if i == req.active_segment {
+                            active_numbered = cl.cands.numbered;
+                            active_meaning =
+                                cl.cands.selected_meaning.clone().filter(|m| !m.is_empty());
+                        }
+                        list = build_meltype_clause_candidates(&cl.cands, &cl.surface, &seg.reading);
+                    }
+                } else {
+                    let first = &seg_clauses[0];
+                    let suffix: String = seg_clauses[1..].iter().map(|c| c.surface.as_str()).collect();
+                    if i == req.active_segment {
+                        active_numbered = first.cands.numbered;
+                        active_meaning =
+                            first.cands.selected_meaning.clone().filter(|m| !m.is_empty());
+                    }
+                    for (idx, item) in first.cands.items.iter().enumerate() {
+                        let note = first.cands.notes.get(idx).and_then(|n| n.clone());
+                        list.push(Candidate {
+                            text: format!("{item}{suffix}"),
+                            reading: seg.reading.clone(),
+                            comment: note,
+                            source: "meltype".into(),
+                            score: 1.0 - (idx as f32 * 0.005),
+                            id: Some(idx as i32),
+                        });
+                    }
+                    if list.is_empty() {
+                        list.push(Candidate {
+                            text: surf.clone(),
+                            reading: seg.reading.clone(),
+                            comment: None,
+                            source: "meltype".into(),
+                            score: 0.9,
+                            id: Some(0),
+                        });
+                    }
+                }
+                if list.is_empty() {
+                    list.push(Candidate {
+                        text: seg.reading.clone(),
+                        reading: seg.reading.clone(),
+                        comment: None,
+                        source: "meltype".into(),
+                        score: 0.1,
+                        id: Some(0),
+                    });
+                }
+                ctx_before.push_str(&list[0].text);
+                all_cands.push(list);
+            }
+        }
+
+        let active = req.active_segment.min(req.segments.len().saturating_sub(1));
+        let rp_before: String = req.segments[..active]
+            .iter()
+            .map(|s| s.reading.as_str())
+            .collect();
+        let rp_focus = req
+            .segments
+            .get(active)
+            .map(|s| s.reading.clone())
+            .unwrap_or_default();
+        let rp_after: String = req
+            .segments
+            .get(active + 1..)
+            .map(|sl| sl.iter().map(|s| s.reading.as_str()).collect())
+            .unwrap_or_default();
+        let mut hint_parts = Vec::new();
+        if let Some(sp) = spelling {
+            hint_parts.push(sp);
+        }
+        if let Some(h) = hint {
+            hint_parts.push(h);
+        }
+
+        Ok(ConvertOutput {
+            segment_candidates: all_cands,
+            candidate_paging: Some(CandidatePagingInfo {
+                total_count: None,
+                page_offset: 0,
+                has_prev: None,
+                has_next: None,
+                footer_label: None,
+                unfocused: false,
+                selection_labels: Vec::new(),
+                numbered: Some(active_numbered),
+            }),
+            reading_preview: Some(ReadingPreview {
+                before: rp_before,
+                focus: rp_focus,
+                after: rp_after,
+            }),
+            prompt_hint: if hint_parts.is_empty() {
+                None
+            } else {
+                Some(hint_parts.join("　"))
+            },
+            candidate_meaning: active_meaning,
+            page_size: Some(9),
+            ..Default::default()
+        })
     }
+
+    pub fn convert_segments_stateless(&self, segments: &[Segment]) -> Result<Vec<Vec<Candidate>>> {
+        let out = self.convert_request(&ConvertRequest {
+            segments: segments.to_vec(),
+            active_segment: 0,
+            surrounding_text: None,
+            surrounding_cursor: 0,
+            epoch: 0,
+            is_suggest: false,
+            mode: InputMode::Hiragana,
+        })?;
+        Ok(out.segment_candidates)
+    }
+
+    pub fn on_commit_segments(&self, _committed: &[CommittedSegment]) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ClauseData {
+    surface: String,
+    cands: MeltypeCandidates,
+}
+
+fn build_meltype_clause_candidates(
+    cands: &MeltypeCandidates,
+    fallback_surface: &str,
+    reading: &str,
+) -> Vec<Candidate> {
+    let mut list = Vec::with_capacity(cands.items.len().max(1));
+    for (idx, item) in cands.items.iter().enumerate() {
+        let note = cands.notes.get(idx).and_then(|n| n.clone());
+        list.push(Candidate {
+            text: item.clone(),
+            reading: reading.to_string(),
+            comment: note,
+            source: "meltype".into(),
+            score: 1.0 - (idx as f32 * 0.005),
+            id: Some(idx as i32),
+        });
+    }
+    if list.is_empty() {
+        list.push(Candidate {
+            text: if fallback_surface.is_empty() {
+                reading.to_string()
+            } else {
+                fallback_surface.to_string()
+            },
+            reading: reading.to_string(),
+            comment: None,
+            source: "meltype".into(),
+            score: 0.9,
+            id: Some(0),
+        });
+    }
+    list
+}
+
+fn is_kana_reading_char(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c)
+        || c == 'ー'
+        || c == '・'
+        || c == '、'
+        || c == '。'
+        || c == '「'
+        || c == '」'
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn splice_text_at_cursor(buf: &mut PreeditBuffer, insert: &str) {
+    let byte_pos = char_to_byte_idx(&buf.text, buf.cursor_char);
+    buf.text.insert_str(byte_pos, insert);
+    buf.cursor_char += insert.chars().count();
+}
+
+fn split_confirmed_and_pending_ascii(s: &str) -> (String, String) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut split = chars.len();
+    while split > 0 && chars[split - 1].is_ascii_lowercase() {
+        split -= 1;
+    }
+    (
+        chars[..split].iter().collect(),
+        chars[split..].iter().collect(),
+    )
 }
 
 enum EventAction {
@@ -992,5 +1689,112 @@ mod tests {
         );
 
         pool.close_session(7001);
+    }
+
+    #[test]
+    fn open_pipeline_preedit_segmenter_converter_work_independently() {
+        if crate::native::resolve_runtime_dir().is_none() {
+            return;
+        }
+        let pool = MeltypeSessionPool::new();
+
+        // 1a) Preedit Japanese romaji typing + pending raw consonant + 'n' handling.
+        let mut jp_buf = PreeditBuffer::default();
+        for ch in ["n", "i", "h", "o", "n", "g", "o", "k"] {
+            jp_buf = pool
+                .apply_preedit_edit(&jp_buf, PreeditOp::InsertChar(ch.into()))
+                .unwrap();
+        }
+        assert_eq!(jp_buf.text, "にほんご");
+        assert_eq!(jp_buf.raw, "k");
+
+        let n_buf = pool
+            .apply_preedit_edit(&PreeditBuffer::default(), PreeditOp::InsertChar("n".into()))
+            .unwrap();
+        assert_eq!(n_buf.raw, "n");
+        let ni_buf = pool
+            .apply_preedit_edit(&n_buf, PreeditOp::InsertChar("i".into()))
+            .unwrap();
+        assert_eq!(ni_buf.text, "に");
+        assert!(ni_buf.raw.is_empty());
+
+        // 1b) Preedit English auto-detection ("hello" -> stays "hello"!).
+        let mut en_buf = PreeditBuffer::default();
+        for ch in ["h", "e", "l", "l", "o"] {
+            en_buf = pool
+                .apply_preedit_edit(&en_buf, PreeditOp::InsertChar(ch.into()))
+                .unwrap();
+        }
+        assert!(en_buf.text.eq_ignore_ascii_case("hello"), "got {en_buf:?}");
+        assert!(en_buf.raw.is_empty());
+
+        // 2) Segmenter: multi-clause splitting + locked splits.
+        let sent = "にほんごがっこうをべんきょうする";
+        let segs = pool.segment_text(sent, 0, &[]).unwrap();
+        assert_eq!(segs.len(), 2, "expected 2 clauses, got {segs:?}");
+        assert_eq!(segs[0].reading, "にほんごがっこうを");
+        assert_eq!(segs[1].reading, "べんきょうする");
+
+        let locked = pool.segment_text(sent, 0, &["にほんご".len()]).unwrap();
+        assert_eq!(locked[0].reading, "にほんご");
+        assert!(locked[0].locked);
+
+        // 3) Converter: live conversion, multi-clause conversion, and EN pass-through.
+        let live_out = pool
+            .convert_request(&ConvertRequest {
+                segments: vec![Segment {
+                    reading: "きょうはいいてんき".into(),
+                    start_byte: 0,
+                    end_byte: "きょうはいいてんき".len(),
+                    locked: false,
+                }],
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 1,
+                is_suggest: true,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert!(
+            live_out
+                .live_commit_text
+                .as_deref()
+                .is_some_and(|s| s.contains("天気")),
+            "expected live conversion for 'きょうはいいてんき', got {live_out:?}"
+        );
+
+        let conv_out = pool
+            .convert_request(&ConvertRequest {
+                segments: segs,
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 2,
+                is_suggest: false,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert_eq!(conv_out.segment_candidates.len(), 2);
+        assert!(conv_out.segment_candidates[0].iter().any(|c| c.text.contains("日本語学校")));
+        assert!(conv_out.segment_candidates[1].iter().any(|c| c.text.contains("勉強")));
+
+        let en_out = pool
+            .convert_request(&ConvertRequest {
+                segments: vec![Segment {
+                    reading: "hello".into(),
+                    start_byte: 0,
+                    end_byte: 5,
+                    locked: false,
+                }],
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 3,
+                is_suggest: true,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert_eq!(en_out.live_commit_text.as_deref(), Some("hello"));
     }
 }

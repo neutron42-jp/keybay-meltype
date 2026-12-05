@@ -1,0 +1,9 @@
+id = "meltype"
+name = "Keybay Meltype (Auto-EN/JP + Mozc + Zenzai) Module"
+version = "0.1.0"
+description = "Connects Keybay to Meltype NativeAOT engine (automatic English/Japanese detection, live conversion, Mozc + Zenzai, custom romaji/AZIK, and learning)"
+plugins = ["plugins/keymap.ts", "plugins/layout.ts"]
+
+[native]
+cargo_manifest = "Cargo.toml"
+library_name = "keybay_meltype_module"

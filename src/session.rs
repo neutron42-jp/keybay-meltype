@@ -33,7 +33,6 @@ struct PreeditMirror {
 pub struct MeltypeSessionPool {
     sessions: Mutex<HashMap<u64, PerSession>>,
     preedit_mirror: Mutex<PreeditMirror>,
-    stateless_host: Mutex<Option<MeltypeHost>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +123,6 @@ impl MeltypeSessionPool {
         Self {
             sessions: Mutex::new(HashMap::new()),
             preedit_mirror: Mutex::new(PreeditMirror::default()),
-            stateless_host: Mutex::new(None),
         }
     }
 
@@ -269,19 +267,29 @@ impl MeltypeSessionPool {
     }
 
     fn with_stateless_host<T>(&self, f: impl FnOnce(&MeltypeHost) -> Result<T>) -> Result<T> {
-        let mut guard = self.stateless_host.lock().expect("meltype host lock");
-        if guard.is_none() {
-            let lib = MeltypeNativeLib::global()?;
-            *guard = Some(lib.create_host()?);
-        }
-        let host = guard.as_ref().expect("host initialized");
+        let lib = MeltypeNativeLib::global()?;
+        let host = lib.create_host()?;
         let _ = host.handle_json(
             &serde_json::json!({
                 "version": 1,
-                "type": "CommitRequested",
+                "type": "JapaneseModeSelected",
                 "instance": "keybay-stateless",
-                "field": { "composing": true, "traits": [], "canRemove": false },
-                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
+                "field": { "composing": false, "traits": [], "canRemove": false }
+            })
+            .to_string(),
+        );
+        f(&host)
+    }
+
+    fn eval_pure_jp_f6(&self, _host: &MeltypeHost, seq: &str) -> Result<(String, String)> {
+        let lib = MeltypeNativeLib::global()?;
+        let host = &lib.create_host()?;
+        let _ = host.handle_json(
+            &serde_json::json!({
+                "version": 1,
+                "type": "JapaneseModeSelected",
+                "instance": "keybay-stateless",
+                "field": { "composing": false, "traits": [], "canRemove": false }
             })
             .to_string(),
         );
@@ -294,18 +302,53 @@ impl MeltypeSessionPool {
             })
             .to_string(),
         );
-        let res = f(host);
-        let _ = host.handle_json(
-            &serde_json::json!({
+        let mut last_view: Option<MeltypeView> = None;
+        let mut committed = String::new();
+        for ch in seq.chars() {
+            let vk = if ch == ' ' { 0x20 } else { 0 };
+            let ev = serde_json::json!({
                 "version": 1,
-                "type": "CommitRequested",
+                "type": "KeyPressed",
                 "instance": "keybay-stateless",
-                "field": { "composing": true, "traits": [], "canRemove": false },
-                "caret": { "moved": true, "passedKey": 0, "focusLeft": true }
-            })
-            .to_string(),
-        );
-        res
+                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+                "key": { "vk": vk, "ch": ch as u32, "shift": ch.is_ascii_uppercase(), "ctrl": false, "alt": false, "command": false }
+            });
+            let raw = host.handle_json(&ev.to_string())?;
+            if let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw) {
+                for c in out.result.commits {
+                    committed.push_str(&c.text);
+                }
+                if out.result.view.is_some() {
+                    last_view = out.result.view;
+                }
+            }
+        }
+        let f6 = serde_json::json!({
+            "version": 1,
+            "type": "KeyPressed",
+            "instance": "keybay-stateless",
+            "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
+            "key": { "vk": 0x75, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
+        });
+        let f6_raw = host.handle_json(&f6.to_string())?;
+        let f6_out: MeltypeOutput = serde_json::from_str(&f6_raw)?;
+        let view_text = f6_out
+            .result
+            .view
+            .map(|v| v.text)
+            .or_else(|| last_view.map(|v| v.text))
+            .unwrap_or_default();
+        let combined = format!("{committed}{view_text}");
+        let (mut confirmed, mut pending_raw) = split_confirmed_and_pending_ascii(&combined);
+        if pending_raw.is_empty()
+            && confirmed.ends_with('ん')
+            && seq.ends_with('n')
+            && !seq.ends_with("nn")
+        {
+            confirmed.pop();
+            pending_raw.push('n');
+        }
+        Ok((confirmed, pending_raw))
     }
 
     fn eval_meltype_romaji_seq(&self, seq: &str) -> Result<(String, String, bool)> {
@@ -319,7 +362,7 @@ impl MeltypeSessionPool {
                     "type": "KeyPressed",
                     "instance": "keybay-stateless",
                     "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
-                    "key": { "vk": vk, "ch": ch as u32, "shift": false, "ctrl": false, "alt": false, "command": false }
+                    "key": { "vk": vk, "ch": ch as u32, "shift": ch.is_ascii_uppercase(), "ctrl": false, "alt": false, "command": false }
                 });
                 let raw = host.handle_json(&ev.to_string())?;
                 if let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw) {
@@ -340,34 +383,62 @@ impl MeltypeSessionPool {
                 return Ok((format!("{committed}{}", v.text), String::new(), true));
             }
 
-            let f6 = serde_json::json!({
-                "version": 1,
-                "type": "KeyPressed",
-                "instance": "keybay-stateless",
-                "field": { "before": "", "after": "", "composing": true, "traits": [], "canRemove": false },
-                "key": { "vk": 0x75, "ch": 0, "shift": false, "ctrl": false, "alt": false, "command": false }
-            });
-            let f6_raw = host.handle_json(&f6.to_string())?;
-            let f6_out: MeltypeOutput = serde_json::from_str(&f6_raw)?;
-            let view_text = f6_out
-                .result
-                .view
-                .map(|v| v.text)
-                .or_else(|| last_view.map(|v| v.text))
-                .unwrap_or_default();
-
-            let combined = format!("{committed}{view_text}");
-            let (mut confirmed, mut pending_raw) = split_confirmed_and_pending_ascii(&combined);
-            if pending_raw.is_empty()
-                && confirmed.ends_with('ん')
-                && seq.ends_with('n')
-                && !seq.ends_with("nn")
+            // Preserve any English word recognized by Meltype inside a mixed JP/EN phrase
+            // so F6 only converts the surrounding Japanese spans into Hiragana reading.
+            if let Some(ref v) = last_view
+                && let Some(mixed) = self.split_mixed_jp_en_reading(host, seq, &committed, &v.text)?
             {
-                confirmed.pop();
-                pending_raw.push('n');
+                return Ok((mixed.0, mixed.1, false));
             }
+
+            let (confirmed, pending_raw) = self.eval_pure_jp_f6(host, seq)?;
             Ok((confirmed, pending_raw, false))
         })
+    }
+
+    fn split_mixed_jp_en_reading(
+        &self,
+        host: &MeltypeHost,
+        seq: &str,
+        committed: &str,
+        view_text: &str,
+    ) -> Result<Option<(String, String)>> {
+        if view_text.is_empty() || !committed.is_empty() {
+            return Ok(None);
+        }
+        let tokens = extract_confirmed_english_tokens(view_text);
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+
+        let mut search_from = 0usize;
+        let mut parts: Vec<(&str, &str)> = Vec::new();
+        for tok in &tokens {
+            let Some(rel) = seq[search_from..].find(tok.as_str()) else {
+                return Ok(None);
+            };
+            let start = search_from + rel;
+            parts.push((&seq[search_from..start], &seq[start..start + tok.len()]));
+            search_from = start + tok.len();
+        }
+
+        let mut full_confirmed = String::new();
+        for (jp_prefix, en_tok) in parts {
+            if !jp_prefix.is_empty() {
+                let (c, r) = self.eval_pure_jp_f6(host, jp_prefix)?;
+                full_confirmed.push_str(&c);
+                full_confirmed.push_str(&if r == "n" { "ん".to_string() } else { r });
+            }
+            full_confirmed.push_str(en_tok);
+        }
+        let tail = &seq[search_from..];
+        let mut tail_raw = String::new();
+        if !tail.is_empty() {
+            let (c, r) = self.eval_pure_jp_f6(host, tail)?;
+            full_confirmed.push_str(&c);
+            tail_raw = r;
+        }
+        Ok(Some((full_confirmed, tail_raw)))
     }
 
     /// Open-pipeline `PreeditSlot::apply_edit`: uses Meltype's romaji rules and automatic
@@ -666,18 +737,28 @@ impl MeltypeSessionPool {
                 break;
             }
             let rem = &tail[local_off..];
-            let matched = cl
-                .cands
-                .items
-                .iter()
-                .filter(|item| {
-                    !item.is_empty()
-                        && item.len() < rem.len()
-                        && rem.starts_with(item.as_str())
-                        && item.chars().all(is_kana_reading_char)
-                })
-                .min_by_key(|item| item.len())
-                .cloned();
+            let literal_match = if (cl.surface.is_ascii() || matches!(cl.surface.as_str(), "、" | "。" | "ー" | "・" | "「" | "」"))
+                && !cl.surface.is_empty()
+                && cl.surface.len() < rem.len()
+                && rem.starts_with(cl.surface.as_str())
+            {
+                Some(cl.surface.clone())
+            } else {
+                None
+            };
+            let matched = literal_match.or_else(|| {
+                cl.cands
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        !item.is_empty()
+                            && item.len() < rem.len()
+                            && rem.starts_with(item.as_str())
+                            && item.chars().all(is_kana_reading_char)
+                    })
+                    .min_by_key(|item| item.len())
+                    .cloned()
+            });
             if let Some(m) = matched {
                 let len = m.len();
                 segments.push(Segment {
@@ -779,29 +860,97 @@ impl MeltypeSessionPool {
             None => (String::new(), String::new()),
         };
 
-        let live_enabled = load_meltype_config_json(&meltype_config_path())
+        let cfg = load_meltype_config_json(&meltype_config_path());
+        let live_enabled = cfg
+            .as_ref()
             .and_then(|m| m.get("LiveConversion").and_then(|v| v.as_bool()))
+            .unwrap_or(true);
+        let predictive_enabled = cfg
+            .as_ref()
+            .and_then(|m| m.get("PredictiveCandidates").and_then(|v| v.as_bool()))
             .unwrap_or(true);
 
         if req.is_suggest {
-            if !live_enabled {
+            if !live_enabled && !predictive_enabled {
                 return Ok(ConvertOutput {
                     segment_candidates: vec![Vec::new(); req.segments.len()],
                     page_size: Some(9),
                     ..Default::default()
                 });
             }
-            let (live_surface, _, _hint, _spelling) =
+            let (live_surface, clauses, _hint, _spelling) =
                 self.run_method2_clauses(&full_reading, &before, &after)?;
+            let mut seg_cands = vec![Vec::new(); req.segments.len()];
+            let mut paging = None;
+            if predictive_enabled && !clauses.is_empty() {
+                let mut preds = Vec::new();
+                if clauses.len() == 1 {
+                    preds = build_meltype_clause_candidates(
+                        &clauses[0].cands,
+                        &live_surface,
+                        &full_reading,
+                    );
+                } else {
+                    let first = &clauses[0];
+                    let suffix: String = clauses[1..].iter().map(|c| c.surface.as_str()).collect();
+                    for (idx, item) in first.cands.items.iter().enumerate() {
+                        let note = first.cands.notes.get(idx).and_then(|n| n.clone());
+                        preds.push(Candidate {
+                            text: format!("{item}{suffix}"),
+                            reading: full_reading.clone(),
+                            comment: note,
+                            source: "meltype".into(),
+                            score: 1.0 - (idx as f32 * 0.005),
+                            id: Some(idx as i32),
+                        });
+                    }
+                    if preds.is_empty() {
+                        preds.push(Candidate {
+                            text: live_surface.clone(),
+                            reading: full_reading.clone(),
+                            comment: None,
+                            source: "meltype".into(),
+                            score: 1.0,
+                            id: Some(0),
+                        });
+                    }
+                }
+                if let Some(slot0) = seg_cands.first_mut() {
+                    *slot0 = preds;
+                }
+                paging = Some(CandidatePagingInfo {
+                    total_count: None,
+                    page_offset: 0,
+                    has_prev: None,
+                    has_next: None,
+                    footer_label: None,
+                    unfocused: true,
+                    selection_labels: Vec::new(),
+                    numbered: Some(false),
+                });
+            }
             return Ok(ConvertOutput {
-                segment_candidates: vec![Vec::new(); req.segments.len()],
-                preedit_spans: Some(vec![StyledSpan {
-                    text: live_surface.clone(),
-                    highlight: false,
-                    underline: true,
-                }]),
-                preedit_cursor_byte: Some(live_surface.len()),
-                live_commit_text: Some(live_surface),
+                segment_candidates: seg_cands,
+                candidate_paging: paging,
+                preedit_spans: if live_enabled {
+                    Some(vec![StyledSpan {
+                        text: live_surface.clone(),
+                        highlight: false,
+                        underline: true,
+                    }])
+                } else {
+                    None
+                },
+                preedit_cursor_byte: if live_enabled {
+                    Some(live_surface.len())
+                } else {
+                    None
+                },
+                live_commit_text: if live_enabled {
+                    Some(live_surface)
+                } else {
+                    None
+                },
                 reading_preview: Some(ReadingPreview {
                     before: full_reading,
                     focus: String::new(),
@@ -1005,6 +1154,34 @@ fn is_kana_reading_char(c: char) -> bool {
         || c == '。'
         || c == '「'
         || c == '」'
+}
+
+fn extract_confirmed_english_tokens(view_text: &str) -> Vec<String> {
+    let chars: Vec<char> = view_text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == '_') {
+                i += 1;
+            }
+            let tok: String = chars[start..i].iter().collect();
+            let followed_by_non_ascii = i < chars.len() && !chars[i].is_ascii();
+            let distinct_en = tok.len() >= 3
+                && (tok.contains('l')
+                    || tok.contains('x')
+                    || tok.contains('q')
+                    || tok.contains('v')
+                    || tok.chars().any(|c| c.is_ascii_uppercase()));
+            if tok.len() >= 2 && (followed_by_non_ascii || distinct_en) {
+                tokens.push(tok);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tokens
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
@@ -1791,5 +1968,31 @@ mod tests {
             })
             .unwrap();
         assert_eq!(en_out.live_commit_text.as_deref(), Some("hello"));
+
+        // 4) Mixed JP/EN sentence ("watashihaLinuxwotsukau") preserves "Linux" end-to-end!
+        let mut mixed_buf = PreeditBuffer::default();
+        for ch in "watashihaLinuxwotsukau".chars() {
+            mixed_buf = pool
+                .apply_preedit_edit(&mixed_buf, PreeditOp::InsertChar(ch.to_string()))
+                .unwrap();
+        }
+        assert_eq!(mixed_buf.text, "わたしはLinuxをつかう");
+        let mixed_segs = pool.segment_text(&mixed_buf.text, 0, &[]).unwrap();
+        assert_eq!(
+            mixed_segs.iter().map(|s| s.reading.as_str()).collect::<Vec<_>>(),
+            vec!["わたしは", "Linux", "を", "つかう"]
+        );
+        let mixed_out = pool
+            .convert_request(&ConvertRequest {
+                segments: mixed_segs,
+                active_segment: 0,
+                surrounding_text: None,
+                surrounding_cursor: 0,
+                epoch: 4,
+                is_suggest: true,
+                mode: InputMode::Hiragana,
+            })
+            .unwrap();
+        assert_eq!(mixed_out.live_commit_text.as_deref(), Some("私はLinuxを使う"));
     }
 }

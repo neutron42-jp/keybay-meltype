@@ -92,7 +92,7 @@ export function apply(ctx: HostContext): LayoutPlugin {
       const items = state.segment_candidates[state.active_segment] || [];
       const curIdx = state.selected_candidate[state.active_segment] ?? 0;
       const paging = state.candidate_paging;
-      const pageSize = state.page_size || 9;
+      const pageSize = Math.max(1, Math.min(9, state.page_size || 9));
 
       let candidatesRender: CandidateListRender | null = null;
       if (items.length > 0) {

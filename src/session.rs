@@ -336,11 +336,17 @@ impl MeltypeSessionPool {
                 && let Ok(out) = serde_json::from_str::<MeltypeOutput>(&raw)
                 && let Some(view) = out.result.view
             {
+                let (prefix, suffix) = if view.clauses.len() > 1 {
+                    let sel = (view.selected_clause.max(0) as usize).min(view.clauses.len() - 1);
+                    (view.clauses[..sel].concat(), view.clauses[sel + 1..].concat())
+                } else {
+                    (String::new(), String::new())
+                };
                 if let Some(cands) = view.candidates {
                     for (idx, text) in cands.items.into_iter().enumerate() {
                         let note = cands.notes.get(idx).and_then(|n| n.clone());
                         list.push(Candidate {
-                            text,
+                            text: format!("{prefix}{text}{suffix}"),
                             reading: seg.reading.clone(),
                             comment: note,
                             source: "meltype".into(),
@@ -1020,6 +1026,19 @@ mod tests {
             stateless[0].iter().any(|c| c.text == "日本語"),
             "expected Method 2 stateless conversion to yield 日本語, got {:?}",
             stateless[0].iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let stateless_multi = pool
+            .convert_segments_stateless(&[Segment {
+                reading: "にほんごがっこう".into(),
+                start_byte: 0,
+                end_byte: "にほんごがっこう".len(),
+                locked: false,
+            }])
+            .unwrap();
+        assert!(
+            stateless_multi[0].iter().any(|c| c.text == "日本語学校"),
+            "expected multi-clause stateless conversion to preserve full segment, got {:?}",
+            stateless_multi[0].iter().map(|c| &c.text).collect::<Vec<_>>()
         );
 
         // 4) extract_editable_reading returns None for pure ASCII English preedit, and hiragana for converted Japanese.

@@ -229,6 +229,17 @@ export function apply(ctx: HostContext): KeymapPlugin {
         ]);
         if (hit) return hit;
 
+        if (
+          effectiveShift &&
+          key.keysym === 0x0020 &&
+          !key.modifiers.ctrl &&
+          !key.modifiers.alt &&
+          !key.modifiers.super &&
+          matchesCombo(key, b.convert, false)
+        ) {
+          return { type: 'Consumed', intents: [{ type: 'StartConvert' }] };
+        }
+
         const altNumIdx = resolveNumberKey(key, false);
         if (altNumIdx >= 0) {
           return {

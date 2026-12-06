@@ -386,8 +386,7 @@ impl MeltypeSessionPool {
 
             if let Some(ref v) = last_view
                 && v.typed_keys.is_none()
-                && v.text.is_ascii()
-                && v.text.chars().count() >= 2
+                && looks_like_english_word(&v.text)
             {
                 return Ok((format!("{committed}{}", v.text), String::new(), true));
             }
@@ -439,8 +438,7 @@ impl MeltypeSessionPool {
 
         if let Some(ref v) = mirror.last_view
             && v.typed_keys.is_none()
-            && v.text.is_ascii()
-            && v.text.chars().count() >= 2
+            && looks_like_english_word(&v.text)
         {
             mirror.was_en_or_mixed = true;
             return Ok((format!("{}{}", mirror.committed, v.text), String::new(), true));
@@ -1272,6 +1270,7 @@ fn extract_confirmed_english_tokens(view_text: &str) -> Vec<String> {
             let tok: String = chars[start..i].iter().collect();
             let followed_by_non_ascii = i < chars.len() && !chars[i].is_ascii();
             let distinct_en = tok.len() >= 3
+                && looks_like_english_word(&tok)
                 && (tok.contains('l')
                     || tok.contains('x')
                     || tok.contains('q')
@@ -1298,6 +1297,13 @@ fn splice_text_at_cursor(buf: &mut PreeditBuffer, insert: &str) {
     let byte_pos = char_to_byte_idx(&buf.text, buf.cursor_char);
     buf.text.insert_str(byte_pos, insert);
     buf.cursor_char += insert.chars().count();
+}
+
+fn looks_like_english_word(s: &str) -> bool {
+    s.is_ascii()
+        && s.chars().count() >= 2
+        && s.bytes()
+            .any(|b| b.is_ascii_uppercase() || matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
 }
 
 fn split_confirmed_and_pending_ascii(s: &str) -> (String, String) {
@@ -2119,5 +2125,85 @@ mod tests {
             })
             .unwrap();
         assert_eq!(mixed_out.live_commit_text.as_deref(), Some("私はLinuxを使う"));
+    }
+
+    #[test]
+    fn small_kana_and_sokuon_after_backspace_stay_kana() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::native::resolve_runtime_dir().is_none() {
+            return;
+        }
+        let pool = MeltypeSessionPool::new();
+
+        // 1) "tesutotta" -> Backspace x2 (erase "った") -> retype "tta" must yield "てすとった", NOT "てすとttあ"
+        let mut buf = PreeditBuffer::default();
+        for ch in "tesutotta".chars() {
+            buf = pool.apply_preedit_edit(&buf, PreeditOp::InsertChar(ch.to_string())).unwrap();
+        }
+        assert_eq!(buf.text, "てすとった");
+        buf = pool.apply_preedit_edit(&buf, PreeditOp::Backspace).unwrap();
+        buf = pool.apply_preedit_edit(&buf, PreeditOp::Backspace).unwrap();
+        assert_eq!(buf.text, "てすと");
+        for ch in "tta".chars() {
+            buf = pool.apply_preedit_edit(&buf, PreeditOp::InsertChar(ch.to_string())).unwrap();
+        }
+        assert_eq!(buf.text, "てすとった");
+        assert!(buf.raw.is_empty());
+
+        // 2) Delete only "た" leaving "てすとっ" -> type "ti" => "てすとっち"
+        buf = pool.apply_preedit_edit(&buf, PreeditOp::Backspace).unwrap();
+        assert_eq!(buf.text, "てすとっ");
+        for ch in "ti".chars() {
+            buf = pool.apply_preedit_edit(&buf, PreeditOp::InsertChar(ch.to_string())).unwrap();
+        }
+        assert_eq!(buf.text, "てすとっち");
+
+        // 3) Small kana sequences (xtu/ltu/lya/xtsu/lwa/kka/tcha) after Backspace stay kana
+        for (seq, expected) in [
+            ("xtu", "てすとっ"),
+            ("ltu", "てすとっ"),
+            ("lya", "てすとゃ"),
+            ("xtsu", "てすとっ"),
+            ("ltsu", "てすとっ"),
+            ("lwa", "てすとゎ"),
+            ("kka", "てすとっか"),
+            ("tcha", "てすとっちゃ"),
+        ] {
+            // Fresh (via mirror)
+            let mut m = PreeditBuffer::default();
+            for ch in ("tesuto".to_string() + seq).chars() {
+                m = pool.apply_preedit_edit(&m, PreeditOp::InsertChar(ch.to_string())).unwrap();
+            }
+            assert_eq!(m.text, expected, "fresh seq={seq}");
+            assert!(m.raw.is_empty(), "fresh seq={seq} left raw={}", m.raw);
+
+            // After Backspace (fallback path)
+            let mut b = PreeditBuffer::default();
+            for ch in "tesuto".chars() {
+                b = pool.apply_preedit_edit(&b, PreeditOp::InsertChar(ch.to_string())).unwrap();
+            }
+            b = pool.apply_preedit_edit(&b, PreeditOp::Backspace).unwrap();
+            for ch in ("to".to_string() + seq).chars() {
+                b = pool.apply_preedit_edit(&b, PreeditOp::InsertChar(ch.to_string())).unwrap();
+            }
+            assert_eq!(b.text, expected, "seq={seq}");
+            assert!(b.raw.is_empty(), "seq={seq} left raw={}", b.raw);
+        }
+
+        // 4) From empty: "tt" -> sokuon + raw 't', then 'a' -> "った"; "nn"/"xn" -> "ん"; "hello" stays English
+        let mut tt = PreeditBuffer::default();
+        tt = pool.apply_preedit_edit(&tt, PreeditOp::InsertChar("t".into())).unwrap();
+        tt = pool.apply_preedit_edit(&tt, PreeditOp::InsertChar("t".into())).unwrap();
+        assert_eq!(tt.text, "っ");
+        assert_eq!(tt.raw, "t");
+        tt = pool.apply_preedit_edit(&tt, PreeditOp::InsertChar("a".into())).unwrap();
+        assert_eq!(tt.text, "った");
+        assert!(tt.raw.is_empty());
+
+        let mut en = PreeditBuffer::default();
+        for ch in "hello".chars() {
+            en = pool.apply_preedit_edit(&en, PreeditOp::InsertChar(ch.to_string())).unwrap();
+        }
+        assert!(en.text.eq_ignore_ascii_case("hello"));
     }
 }

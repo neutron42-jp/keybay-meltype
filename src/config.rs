@@ -5,11 +5,18 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::native::{MeltypeNativeLib, default_meltype_data_dir, resolve_runtime_dir};
+use crate::native::{
+    MeltypeRuntime, RuntimeSource, default_meltype_data_dir, resolve_runtime_dir,
+    self_module_root,
+};
 use crate::types::{ConfigField, ConfigFieldKind, ConfigSchema, CustomAction, SelectOption};
 
 pub fn meltype_config_path() -> PathBuf {
     default_meltype_data_dir().join("config.json")
+}
+
+pub fn meltype_schema_json_path() -> PathBuf {
+    default_meltype_data_dir().join("config.schema.json")
 }
 
 pub fn load_meltype_config_json(path: &Path) -> Option<Map<String, Value>> {
@@ -18,6 +25,21 @@ pub fn load_meltype_config_json(path: &Path) -> Option<Map<String, Value>> {
         Value::Object(map) => Some(map),
         _ => None,
     }
+}
+
+pub fn runtime_prefs_from_converter_json(conv: &Value) -> (RuntimeSource, Option<PathBuf>) {
+    let source = conv
+        .get("meltype_runtime_source")
+        .and_then(|v| v.as_str())
+        .map(RuntimeSource::from_str_name)
+        .unwrap_or(RuntimeSource::Auto);
+    let custom_dir = conv
+        .get("meltype_runtime_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    (source, custom_dir)
 }
 
 fn opt(value: &str, label: &str) -> SelectOption {
@@ -30,7 +52,17 @@ fn opt(value: &str, label: &str) -> SelectOption {
 fn meltype_field_scope(key: &str) -> Option<String> {
     if matches!(
         key,
-        "RomajiTable" | "LearningEnabled" | "ContextualLearning" | "SnippetMark"
+        "meltype_runtime_source"
+            | "meltype_runtime_dir"
+            | "RomajiTable"
+            | "LearningEnabled"
+            | "ContextualLearning"
+            | "SnippetMark"
+            | "ZenzaiServerPath"
+            | "ZenzaiModelPath"
+            | "ZenzaiDevice"
+            | "FileLog"
+            | "LogTypedText"
     ) {
         Some("module".to_string())
     } else {
@@ -83,8 +115,253 @@ fn text_field(key: &str, label: &str, cat: &str, desc: &str, default: String) ->
     }
 }
 
-/// Full `meltype.converter` schema synced with `~/.local/share/Meltype/config.json`.
-pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSchema {
+fn file_path_field(key: &str, label: &str, cat: &str, desc: &str, default: String) -> ConfigField {
+    ConfigField {
+        key: key.to_string(),
+        label: label.to_string(),
+        description: Some(format!("[{cat}] {desc}")),
+        scope: meltype_field_scope(key),
+        spec: ConfigFieldKind::FilePath { default },
+    }
+}
+
+fn runtime_management_fields() -> Vec<ConfigField> {
+    vec![
+        select_field(
+            "meltype_runtime_source",
+            "Runtime Source Preference",
+            "Server",
+            "Choose whether Keybay prefers standalone fcitx5 Meltype (/usr/lib*/fcitx5/meltype.so -> /opt/meltype), Keybay managed (~/.local/share/keybay/meltype-runtime), or a custom directory",
+            vec![
+                opt("auto", "Auto (fcitx5 Standalone > Keybay Managed)"),
+                opt("system", "fcitx5 Standalone / System Package"),
+                opt("managed", "Keybay Managed (~/.local/share/keybay/meltype-runtime)"),
+                opt("custom", "Custom Directory Below"),
+            ],
+            "auto".to_string(),
+        ),
+        file_path_field(
+            "meltype_runtime_dir",
+            "Custom Meltype Runtime Directory",
+            "Server",
+            "Optional directory path containing libMeltypeNative.so (overrides auto search when set)",
+            String::new(),
+        ),
+    ]
+}
+
+fn map_schema_category(raw: Option<&str>) -> (u32, String) {
+    let Some(raw_cat) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (999, "Display & Learning".to_string());
+    };
+
+    let (order, stripped) = if let Some((num_part, rest)) = raw_cat.split_once('.')
+        && let Ok(n) = num_part.trim().parse::<u32>()
+    {
+        (n, rest.trim())
+    } else {
+        (500, raw_cat)
+    };
+
+    let mapped = match stripped {
+        "全般" => "General",
+        "入力方式" => "Input Method",
+        "入力モード" => "Input Mode",
+        "判定" => "EN/JP Auto-Detection",
+        "変換" | "候補" => "Conversion & AI",
+        "記号・スペース" => "Punctuation & Spaces",
+        "キー操作" => "Key Behavior",
+        "表示" => "Display & Learning",
+        "学習" => "Learning",
+        "アプリ" => "Apps",
+        "ログ" => "Logging",
+        other => other,
+    };
+
+    (order, mapped.to_string())
+}
+
+fn supports_linux(prop: &Map<String, Value>) -> bool {
+    let Some(plats) = prop.get("x-platforms").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    if plats.is_empty() {
+        return true;
+    }
+    plats
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|p| p.eq_ignore_ascii_case("linux"))
+}
+
+fn primary_schema_type(prop: &Map<String, Value>) -> Option<&str> {
+    match prop.get("type") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|t| *t != "null"),
+        _ => None,
+    }
+}
+
+fn is_path_like_key(key: &str) -> bool {
+    key.ends_with("Path") || key.ends_with("Dir") || key.ends_with("File")
+}
+
+/// Parses upstream `config.schema.json` into Keybay `ConfigField` items so newly added
+/// Meltype settings are automatically exposed in `keybay-settings`.
+pub fn parse_meltype_schema_json(
+    schema_path: &Path,
+    live: Option<&Map<String, Value>>,
+) -> Option<Vec<ConfigField>> {
+    let raw = std::fs::read_to_string(schema_path).ok()?;
+    let root: Value = serde_json::from_str(&raw).ok()?;
+    let props = root.get("properties")?.as_object()?;
+
+    let mut ordered: Vec<(u32, String, ConfigField)> = Vec::new();
+
+    for (key, prop_val) in props {
+        if matches!(
+            key.as_str(),
+            "$schema"
+                | "Enabled"
+                | "SettingsVersion"
+                | "ActiveProfile"
+                | "EffectiveModeIndicator"
+                | "ShowsGuide"
+        ) {
+            continue;
+        }
+        let Some(prop) = prop_val.as_object() else {
+            continue;
+        };
+        if !supports_linux(prop) {
+            continue;
+        }
+
+        let label = prop
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str())
+            .to_string();
+        let desc = prop
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let (cat_order, cat) =
+            map_schema_category(prop.get("x-category").and_then(|v| v.as_str()));
+
+        let live_val = live.and_then(|m| m.get(key));
+        let default_val = live_val.or_else(|| prop.get("default"));
+
+        let field = if let Some(enums) = prop.get("enum").and_then(|v| v.as_array())
+            && !enums.is_empty()
+        {
+            let enum_descs = prop.get("enumDescriptions").and_then(|v| v.as_array());
+            let mut options = Vec::new();
+            for (i, item) in enums.iter().enumerate() {
+                let Some(val_str) = item.as_str() else {
+                    continue;
+                };
+                let opt_label = enum_descs
+                    .and_then(|d| d.get(i))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 48)
+                    .unwrap_or(val_str);
+                options.push(opt(val_str, opt_label));
+            }
+            if options.is_empty() {
+                continue;
+            }
+            let def = default_val
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| options[0].value.clone());
+            select_field(key, &label, &cat, &desc, options, def)
+        } else {
+            match primary_schema_type(prop) {
+                Some("boolean") => {
+                    let def = default_val.and_then(|v| v.as_bool()).unwrap_or(false);
+                    toggle_field(key, &label, &cat, &desc, def)
+                }
+                Some("integer") => {
+                    let min = prop.get("minimum").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let max = prop.get("maximum").and_then(|v| v.as_i64()).unwrap_or(10_000);
+                    let def = default_val
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(min)
+                        .clamp(min, max);
+                    ConfigField {
+                        key: key.clone(),
+                        label,
+                        description: Some(format!("[{cat}] {desc}")),
+                        scope: meltype_field_scope(key),
+                        spec: ConfigFieldKind::IntRange {
+                            min,
+                            max,
+                            step: 1,
+                            default: def,
+                        },
+                    }
+                }
+                Some("number") => {
+                    let min = prop.get("minimum").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let max = prop
+                        .get("maximum")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1000.0);
+                    let def = default_val
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(min)
+                        .clamp(min, max);
+                    ConfigField {
+                        key: key.clone(),
+                        label,
+                        description: Some(format!("[{cat}] {desc}")),
+                        scope: meltype_field_scope(key),
+                        spec: ConfigFieldKind::FloatRange {
+                            min,
+                            max,
+                            step: 0.1,
+                            default: def,
+                        },
+                    }
+                }
+                Some("string") => {
+                    let def = default_val
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if is_path_like_key(key) {
+                        file_path_field(key, &label, &cat, &desc, def)
+                    } else {
+                        text_field(key, &label, &cat, &desc, def)
+                    }
+                }
+                _ => continue,
+            }
+        };
+
+        ordered.push((cat_order, key.clone(), field));
+    }
+
+    if ordered.is_empty() {
+        return None;
+    }
+
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut fields: Vec<ConfigField> = ordered.into_iter().map(|(_, _, f)| f).collect();
+    fields.extend(runtime_management_fields());
+    Some(fields)
+}
+
+fn fallback_meltype_fields(live: Option<&Map<String, Value>>) -> Vec<ConfigField> {
     let b = |k: &str, def: bool| -> bool {
         live.and_then(|m| m.get(k))
             .and_then(|v| v.as_bool())
@@ -97,8 +374,7 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             .unwrap_or_else(|| def.to_string())
     };
 
-    let fields = vec![
-        // ---- Input Method ----
+    let mut fields = vec![
         select_field(
             "InputStyle",
             "Input Method",
@@ -121,7 +397,6 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             ],
             s("RomajiTable", "Standard"),
         ),
-        // ---- EN/JP Auto-Detection ----
         toggle_field(
             "AutoDetection",
             "Automatic English / Japanese Detection",
@@ -147,7 +422,7 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             "AutoCorrectAfterCommit",
             "Retroactive EN/JP Re-Correction After Commit",
             "EN/JP Auto-Detection",
-            "Rewrite ambiguous committed words (e.g. 'i' -> 'I want') using DeleteSurroundingText when following context clarifies",
+            "Rewrite ambiguous committed words using DeleteSurroundingText when following context clarifies",
             b("AutoCorrectAfterCommit", true),
         ),
         toggle_field(
@@ -157,56 +432,6 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             "Pass /command, $var, or @file tokens directly through at word start",
             b("SigilWordsDirect", true),
         ),
-        toggle_field(
-            "EnglishMentions",
-            "Keep @mentions as English",
-            "EN/JP Auto-Detection",
-            "Keep ASCII characters immediately following '@' in English",
-            b("EnglishMentions", true),
-        ),
-        toggle_field(
-            "CodeCommentSlash",
-            "Detect EN/JP in // Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection after '//' in code-editor fields",
-            b("CodeCommentSlash", true),
-        ),
-        toggle_field(
-            "CodeCommentBlock",
-            "Detect EN/JP in /* ... */ Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection inside block comments in code fields",
-            b("CodeCommentBlock", true),
-        ),
-        toggle_field(
-            "CodeCommentHash",
-            "Detect EN/JP in # Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection after '#' in Python/shell/YAML code fields",
-            b("CodeCommentHash", true),
-        ),
-        toggle_field(
-            "CodeCommentDash",
-            "Detect EN/JP in -- Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection after '--' in SQL/Lua/Haskell code fields",
-            b("CodeCommentDash", true),
-        ),
-        toggle_field(
-            "CodeCommentHtml",
-            "Detect EN/JP in <!-- ... --> Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection inside HTML/XML/Markdown comments",
-            b("CodeCommentHtml", true),
-        ),
-        toggle_field(
-            "CodeCommentRem",
-            "Detect EN/JP in REM Comments",
-            "EN/JP Auto-Detection",
-            "Enable automatic Japanese/English detection after batch REM comments",
-            b("CodeCommentRem", true),
-        ),
-        // ---- Conversion & AI ----
         toggle_field(
             "LiveConversion",
             "Live Conversion",
@@ -218,15 +443,8 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             "PredictiveCandidates",
             "Predictive Candidates",
             "Conversion & AI",
-            "Show predictive completions while typing (Tab / Shift+Tab to choose)",
+            "Show predictive completions while typing",
             b("PredictiveCandidates", true),
-        ),
-        toggle_field(
-            "EnglishNamePredictions",
-            "Predict English Brand & Service Names",
-            "Conversion & AI",
-            "Include English company/service candidates from kana readings >= 3 chars",
-            b("EnglishNamePredictions", false),
         ),
         toggle_field(
             "UseZenzai",
@@ -235,42 +453,6 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             "Use bundled Zenzai neural kana-kanji model via llama-server with Mozc clause alignment",
             b("UseZenzai", true),
         ),
-        text_field(
-            "ZenzaiDevice",
-            "Zenzai GPU Device",
-            "Conversion & AI",
-            "Optional --device passed to Zenzai llama-server (e.g. Vulkan0; empty = CPU)",
-            s("ZenzaiDevice", ""),
-        ),
-        toggle_field(
-            "KeigoMode",
-            "Realtime Keigo (Polite Business Japanese)",
-            "Conversion & AI",
-            "Automatically transform phrases into polite business keigo",
-            b("KeigoMode", false),
-        ),
-        toggle_field(
-            "CalculatorCandidates",
-            "Arithmetic Calculator Candidates",
-            "Conversion & AI",
-            "Evaluate math expressions like 1+2*3 when pressing Space",
-            b("CalculatorCandidates", false),
-        ),
-        toggle_field(
-            "ConsonantAbbreviations",
-            "Consonant Abbreviation Expansion",
-            "Conversion & AI",
-            "Offer abbreviated consonant readings (e.g. ast -> 明日, ngt -> ノート)",
-            b("ConsonantAbbreviations", false),
-        ),
-        text_field(
-            "GitHubRepository",
-            "GitHub Issue/PR Repository (#123 lookup)",
-            "Conversion & AI",
-            "Optional owner/repo to resolve #123 references during Space conversion",
-            s("GitHubRepository", ""),
-        ),
-        // ---- Punctuation & Spaces ----
         select_field(
             "Punctuation",
             "Punctuation Style",
@@ -285,78 +467,11 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             s("Punctuation", "Japanese"),
         ),
         toggle_field(
-            "JapanesePunctuationAfterEnglish",
-            "Japanese Punctuation After English",
-            "Punctuation & Spaces",
-            "Convert comma/period right after an English word inside Japanese text",
-            b("JapanesePunctuationAfterEnglish", false),
-        ),
-        toggle_field(
             "SpaceAroundEnglish",
             "Auto Space Around English Words",
             "Punctuation & Spaces",
             "Insert halfwidth spaces around English words inside Japanese sentences on commit",
             b("SpaceAroundEnglish", false),
-        ),
-        toggle_field(
-            "SpaceAroundNumbers",
-            "Auto Space Around Halfwidth Numbers",
-            "Punctuation & Spaces",
-            "Insert halfwidth spaces around halfwidth numbers inside Japanese sentences",
-            b("SpaceAroundNumbers", false),
-        ),
-        select_field(
-            "SpaceWidth",
-            "Idle Space Width",
-            "Punctuation & Spaces",
-            "Space width inserted by Space and Shift+Space when idle",
-            vec![
-                opt("Standard", "Space=Half, Shift+Space=Full"),
-                opt("HalfWidth", "Always Halfwidth"),
-                opt("FullWidth", "Space=Full, Shift+Space=Half"),
-            ],
-            s("SpaceWidth", "Standard"),
-        ),
-        toggle_field(
-            "FullWidthParentheses",
-            "Fullwidth Parentheses （ ）",
-            "Punctuation & Spaces",
-            "Output fullwidth parentheses in Japanese mode",
-            b("FullWidthParentheses", false),
-        ),
-        toggle_field(
-            "SquareBrackets",
-            "Use Corner Square Brackets ［ ］ for [ ]",
-            "Punctuation & Spaces",
-            "Use ［ ］ instead of 「 」 when pressing bracket keys",
-            b("SquareBrackets", false),
-        ),
-        select_field(
-            "Slash",
-            "Slash Key After Kana",
-            "Punctuation & Spaces",
-            "Character produced for '/' immediately following kana",
-            vec![
-                opt("Slash", "Keep /"),
-                opt("MiddleDot", "Middle Dot ・"),
-                opt("FullWidth", "Fullwidth ／"),
-            ],
-            s("Slash", "Slash"),
-        ),
-        toggle_field(
-            "ZSymbols",
-            "z + Symbol / hjkl Shortcuts",
-            "Punctuation & Spaces",
-            "Enable z/ z. z, z- zh zj zk zl symbol and arrow shortcuts",
-            b("ZSymbols", true),
-        ),
-        // ---- Key Behavior ----
-        toggle_field(
-            "AltKeysSwitchKeyboard",
-            "Left Alt = EN / Right Alt = JP",
-            "Key Behavior",
-            "Single-tap Left Alt for Alphanumeric, Right Alt for Japanese",
-            b("AltKeysSwitchKeyboard", false),
         ),
         toggle_field(
             "TabConversion",
@@ -371,135 +486,6 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             "Key Behavior",
             "Pick numbered candidates directly with 1-9 during conversion",
             b("NumberKeysSelectCandidates", true),
-        ),
-        toggle_field(
-            "ContinueAfterConversion",
-            "Keep Preedit After Typing During Conversion",
-            "Key Behavior",
-            "Append newly typed text instead of auto-committing when converting",
-            b("ContinueAfterConversion", false),
-        ),
-        toggle_field(
-            "SeparateKeyRoles",
-            "Separate Space / Henkan / Muhenkan Roles",
-            "Key Behavior",
-            "Space=open candidates, Henkan=prioritize Japanese, Muhenkan=English",
-            b("SeparateKeyRoles", false),
-        ),
-        toggle_field(
-            "NonConvertCyclesKana",
-            "Muhenkan Cycles Hiragana / Katakana",
-            "Key Behavior",
-            "Cycle Hiragana -> Full Katakana -> Half Katakana on Muhenkan",
-            b("NonConvertCyclesKana", false),
-        ),
-        toggle_field(
-            "CapsLockTypesCapitals",
-            "Type Uppercase on CapsLock in Japanese Mode",
-            "Key Behavior",
-            "Respect CapsLock for uppercase English while in Japanese mode",
-            b("CapsLockTypesCapitals", false),
-        ),
-        toggle_field(
-            "AlphanumericKeyStartsAsTyped",
-            "F10 Starts As-Typed Lowercase",
-            "Key Behavior",
-            "First F10 outputs exact typed lowercase before uppercase cycling",
-            b("AlphanumericKeyStartsAsTyped", false),
-        ),
-        toggle_field(
-            "EscStepsBack",
-            "Esc Steps Back One Stage",
-            "Key Behavior",
-            "Step back Kanji -> Hiragana -> Raw Keys -> Clear on Escape",
-            b("EscStepsBack", false),
-        ),
-        toggle_field(
-            "EscRevertsSelectedClause",
-            "Esc Reverts Only Active Clause to Kana",
-            "Key Behavior",
-            "Revert only the highlighted clause during multi-clause conversion",
-            b("EscRevertsSelectedClause", false),
-        ),
-        toggle_field(
-            "FunctionKeysAffectSelectedClause",
-            "F6-F10 Affect Active Clause Only",
-            "Key Behavior",
-            "Apply F6-F10 script conversion to the focused clause only",
-            b("FunctionKeysAffectSelectedClause", false),
-        ),
-        toggle_field(
-            "AtokConversionKeys",
-            "ATOK-Style Conversion Arrows",
-            "Key Behavior",
-            "Left/Right resizes clauses, Shift+Left/Right moves clauses, Down commits focused",
-            b("AtokConversionKeys", false),
-        ),
-        toggle_field(
-            "PartialCommit",
-            "Shift+Enter Commits Through Active Clause",
-            "Key Behavior",
-            "Commit clauses up to selection and continue editing the rest",
-            b("PartialCommit", false),
-        ),
-        toggle_field(
-            "ConversionStartsAtLastClause",
-            "Focus Last Clause When Conversion Starts",
-            "Key Behavior",
-            "Select the final clause first on Space/conversion start",
-            b("ConversionStartsAtLastClause", false),
-        ),
-        select_field(
-            "ControlKeys",
-            "Ctrl+Key Shortcut Preset",
-            "Key Behavior",
-            "Control shortcut style during composition",
-            vec![
-                opt("Standard", "Standard (Ctrl+U/I/O/P, Ctrl+H)"),
-                opt("Atok", "ATOK (adds Ctrl+K/L clause resize)"),
-                opt("Mac", "macOS (Ctrl+J/K/L/N/P/B/F/A/E/O/I)"),
-            ],
-            s("ControlKeys", "Standard"),
-        ),
-        text_field(
-            "ControlKeyBindings",
-            "Custom Ctrl Bindings",
-            "Key Behavior",
-            "Optional semicolon list, e.g. T=F6;Y=F7;U=F8;I=F9;O=F10",
-            s("ControlKeyBindings", ""),
-        ),
-        // ---- Display & Learning ----
-        select_field(
-            "ModeIndicator",
-            "Mode Indicator Popup Timing",
-            "Display & Learning",
-            "Show 'あ' / 'A' popup near cursor on mode switches",
-            vec![
-                opt("Default", "Default (Platform)"),
-                opt("Never", "Never"),
-                opt("OnSwitch", "On Mode Switch"),
-                opt("OnSwitchAndFocus", "On Mode Switch & Focus"),
-            ],
-            s("ModeIndicator", "Default"),
-        ),
-        select_field(
-            "TypedKeys",
-            "Typed Keys Hint",
-            "Display & Learning",
-            "Display raw romaji or segmented reading underneath preedit",
-            vec![
-                opt("Off", "Off"),
-                opt("Keys", "Raw Keys (kyouhagoogle)"),
-                opt("Kana", "Kana Reading (きょうはgoogle)"),
-            ],
-            s("TypedKeys", "Keys"),
-        ),
-        toggle_field(
-            "ShowGuide",
-            "Show Conversion Key Guide",
-            "Display & Learning",
-            "Show fixed shortcut hints (Space Convert, F7 Katakana) in auxiliary text",
-            b("ShowGuide", true),
         ),
         toggle_field(
             "LearningEnabled",
@@ -523,13 +509,40 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
             s("SnippetMark", ";"),
         ),
     ];
+    fields.extend(runtime_management_fields());
+    fields
+}
+
+pub fn build_meltype_converter_schema(
+    live: Option<&Map<String, Value>>,
+    schema_json_path: Option<&Path>,
+) -> ConfigSchema {
+    let fields = schema_json_path
+        .and_then(|p| parse_meltype_schema_json(p, live))
+        .unwrap_or_else(|| fallback_meltype_fields(live));
 
     let custom_actions = vec![
         CustomAction {
             id: "check_runtime".into(),
             label: "Check Meltype Runtime Status".into(),
             description: Some(
-                "Verify libMeltypeNative.so, Mozc helper, Zenzai llama-server/model, and data folder".into(),
+                "Verify libMeltypeNative.so, worker isolation status, Mozc helper, Zenzai llama-server/model, and data folder".into(),
+            ),
+            scope: Some("module".into()),
+        },
+        CustomAction {
+            id: "update_runtime".into(),
+            label: "Update Meltype Runtime to Latest Release".into(),
+            description: Some(
+                "Download the latest yksr-melt/Meltype release into ~/.local/share/keybay/meltype-runtime and reload the worker".into(),
+            ),
+            scope: Some("module".into()),
+        },
+        CustomAction {
+            id: "reload_runtime".into(),
+            label: "Reload Meltype Worker Process".into(),
+            description: Some(
+                "Restart keybay-meltype-worker to apply updated libMeltypeNative.so, config.json, or dictionaries without restarting fcitx5".into(),
             ),
             scope: Some("module".into()),
         },
@@ -567,20 +580,28 @@ pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSche
         plugin_id: "meltype.converter".into(),
         display_name: "Meltype Converter (NativeAOT + Mozc + Zenzai)".into(),
         description: Some(
-            "Syncs directly with ~/.local/share/Meltype/config.json while preserving existing AppRules, Profiles, and learning data".into(),
+            "Dynamically reads ~/.local/share/Meltype/config.schema.json and syncs ~/.local/share/Meltype/config.json while preserving Profiles and learning data".into(),
         ),
         fields,
         custom_actions,
     }
 }
 
-/// Patches `~/.local/share/Meltype/config.json` with validated `meltype.converter` settings.
-pub fn sync_config_to_meltype_file(conv_json: &Value) -> Result<()> {
+/// Full `meltype.converter` schema synced with `~/.local/share/Meltype/config.schema.json`
+/// and `~/.local/share/Meltype/config.json`.
+pub fn meltype_converter_schema(live: Option<&Map<String, Value>>) -> ConfigSchema {
+    let schema_path = meltype_schema_json_path();
+    build_meltype_converter_schema(live, Some(&schema_path))
+}
+
+/// Patches `~/.local/share/Meltype/config.json` with validated `meltype.converter` settings,
+/// skipping Keybay-internal `meltype_*` control keys. Returns `true` if the file changed.
+pub fn sync_config_to_meltype_file(conv_json: &Value) -> Result<bool> {
     let Some(patch) = conv_json.as_object() else {
-        return Ok(());
+        return Ok(false);
     };
     if patch.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let path = meltype_config_path();
@@ -588,11 +609,14 @@ pub fn sync_config_to_meltype_file(conv_json: &Value) -> Result<()> {
     let before = current.clone();
 
     for (k, v) in patch {
+        if k.starts_with("meltype_") {
+            continue;
+        }
         current.insert(k.clone(), v.clone());
     }
 
     if current == before {
-        return Ok(());
+        return Ok(false);
     }
 
     if let Some(parent) = path.parent() {
@@ -604,41 +628,63 @@ pub fn sync_config_to_meltype_file(conv_json: &Value) -> Result<()> {
         .with_context(|| format!("failed to write {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
         .with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
+    Ok(true)
 }
 
-pub fn run_custom_action(action_id: &str, _payload: &Value) -> Result<Value> {
+fn find_install_runtime_script() -> Option<PathBuf> {
+    if let Some(root) = self_module_root() {
+        let p = root.join("scripts/install-runtime.sh");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let fallback = default_meltype_data_dir()
+        .parent()
+        .map(|d| d.join("keybay/modules/meltype/scripts/install-runtime.sh"));
+    fallback.filter(|p| p.is_file())
+}
+
+pub fn run_custom_action(action_id: &str, payload: &Value) -> Result<Value> {
     let data_dir = default_meltype_data_dir();
     match action_id {
         "check_runtime" => {
             let rt_dir = resolve_runtime_dir();
-            let lib_res = MeltypeNativeLib::global();
-            let (loaded, version, effective_rt, has_mozc, has_zenzai) = match lib_res {
-                Ok(lib) => {
-                    let rt = lib.runtime_dir();
-                    (
-                        true,
-                        lib.version().unwrap_or_else(|| "unknown".into()),
-                        Some(rt.display().to_string()),
-                        rt.join("mozc/meltype_mozc_helper").is_file(),
-                        rt.join("zenzai/llama-server").is_file()
-                            && rt.join("zenzai/zenz-v3.2-small-Q5_K_M.gguf").is_file(),
-                    )
-                }
-                Err(e) => {
-                    warn!("meltype runtime check error: {e}");
-                    (
-                        false,
-                        format!("error: {e}"),
-                        rt_dir.map(|p| p.display().to_string()),
-                        false,
-                        false,
-                    )
-                }
-            };
+            let info_res = MeltypeRuntime::global().info();
+            let (loaded, version, abi, effective_rt, mode, generation, has_mozc, has_zenzai) =
+                match info_res {
+                    Ok(info) => {
+                        let rt = info.runtime_dir;
+                        let has_m = rt.join("mozc/meltype_mozc_helper").is_file();
+                        let has_z = rt.join("zenzai/llama-server").is_file()
+                            && rt.join("zenzai/zenz-v3.2-small-Q5_K_M.gguf").is_file();
+                        (
+                            true,
+                            info.version.unwrap_or_else(|| "unknown".into()),
+                            info.abi,
+                            Some(rt.display().to_string()),
+                            info.mode,
+                            info.generation,
+                            has_m,
+                            has_z,
+                        )
+                    }
+                    Err(e) => {
+                        warn!("meltype runtime check error: {e}");
+                        (
+                            false,
+                            format!("error: {e}"),
+                            "unavailable".into(),
+                            rt_dir.map(|p| p.display().to_string()),
+                            "unavailable".into(),
+                            0,
+                            false,
+                            false,
+                        )
+                    }
+                };
             let msg = if loaded {
                 format!(
-                    "Meltype {version} ready (Mozc: {}, Zenzai: {})",
+                    "Meltype {version} ready [{mode}/{abi}, gen {generation}] (Mozc: {}, Zenzai: {})",
                     if has_mozc { "OK" } else { "missing" },
                     if has_zenzai { "OK" } else { "missing" }
                 )
@@ -648,11 +694,70 @@ pub fn run_custom_action(action_id: &str, _payload: &Value) -> Result<Value> {
             Ok(serde_json::json!({
                 "ok": loaded,
                 "version": version,
+                "abi": abi,
+                "mode": mode,
+                "generation": generation,
                 "runtime_dir": effective_rt,
                 "data_dir": data_dir.display().to_string(),
                 "has_mozc_helper": has_mozc,
                 "has_zenzai": has_zenzai,
                 "message": msg,
+            }))
+        }
+        "update_runtime" => {
+            let Some(script) = find_install_runtime_script() else {
+                bail!("scripts/install-runtime.sh not found in Meltype module directory");
+            };
+            let req_ver = payload
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("latest");
+
+            let out = Command::new("bash")
+                .arg(&script)
+                .arg(req_ver)
+                .output()
+                .with_context(|| format!("failed to execute {}", script.display()))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                bail!("Meltype runtime update failed:\n{stdout}\n{stderr}");
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let reload = MeltypeRuntime::global().restart();
+            match reload {
+                Ok(info) => {
+                    let ver = info.version.unwrap_or_else(|| "unknown".into());
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "version": ver,
+                        "mode": info.mode,
+                        "generation": info.generation,
+                        "runtime_dir": info.runtime_dir.display().to_string(),
+                        "message": format!("Updated & reloaded Meltype {ver} (gen {})", info.generation),
+                        "log": stdout,
+                    }))
+                }
+                Err(e) => Ok(serde_json::json!({
+                    "ok": true,
+                    "restarted": false,
+                    "message": format!("Installed latest Meltype runtime (restart fcitx5 to activate: {e})"),
+                    "log": stdout,
+                })),
+            }
+        }
+        "reload_runtime" => {
+            let info = MeltypeRuntime::global().restart()?;
+            let ver = info.version.unwrap_or_else(|| "unknown".into());
+            Ok(serde_json::json!({
+                "ok": true,
+                "version": ver,
+                "mode": info.mode,
+                "generation": info.generation,
+                "runtime_dir": info.runtime_dir.display().to_string(),
+                "message": format!("Reloaded Meltype worker {ver} (gen {})", info.generation),
             }))
         }
         "open_data_dir" => {

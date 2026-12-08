@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use crate::config::{load_meltype_config_json, meltype_config_path};
 use crate::keys::{alt_vk, is_shift_keysym, resolve_vk_and_char};
-use crate::native::{MeltypeHost, MeltypeNativeLib};
+use crate::native::{MeltypeHost, MeltypeRuntime};
 use crate::types::{
     Candidate, CandidatePagingInfo, CommittedSegment, ConvertOutput, ConvertRequest,
     DeletionRange, InputMode, Intent, PreeditBuffer, PreeditOp, RawKeyEvent, ReadingPreview,
@@ -153,8 +153,7 @@ impl MeltypeSessionPool {
     }
 
     pub fn warm_up(&self) -> Result<()> {
-        let _ = MeltypeNativeLib::global()?;
-        Ok(())
+        MeltypeRuntime::global().warm_up()
     }
 
     pub fn close_session(&self, session_id: u64) {
@@ -248,9 +247,11 @@ impl MeltypeSessionPool {
         }
 
         let mut guard = self.sessions.lock().expect("meltype sessions lock");
+        if guard.get(&session_id).is_some_and(|s| s.host.is_stale()) {
+            guard.remove(&session_id);
+        }
         if !guard.contains_key(&session_id) {
-            let lib = MeltypeNativeLib::global()?;
-            let host = lib.create_host()?;
+            let host = MeltypeRuntime::global().create_host()?;
             guard.insert(
                 session_id,
                 PerSession {
@@ -294,9 +295,8 @@ impl MeltypeSessionPool {
 
     fn with_stateless_host<T>(&self, f: impl FnOnce(&MeltypeHost) -> Result<T>) -> Result<T> {
         let mut guard = self.stateless_host.lock().expect("stateless_host lock");
-        if guard.is_none() {
-            let lib = MeltypeNativeLib::global()?;
-            *guard = Some(lib.create_host()?);
+        if guard.as_ref().is_none_or(MeltypeHost::is_stale) {
+            *guard = Some(MeltypeRuntime::global().create_host()?);
         }
         let host = guard.as_ref().expect("stateless_host populated");
         reset_meltype_host(host);
@@ -305,9 +305,8 @@ impl MeltypeSessionPool {
 
     fn eval_pure_jp_f6(&self, _host: &MeltypeHost, seq: &str) -> Result<(String, String)> {
         let mut guard = self.f6_host.lock().expect("f6_host lock");
-        if guard.is_none() {
-            let lib = MeltypeNativeLib::global()?;
-            *guard = Some(lib.create_host()?);
+        if guard.as_ref().is_none_or(MeltypeHost::is_stale) {
+            *guard = Some(MeltypeRuntime::global().create_host()?);
         }
         let host = guard.as_ref().expect("f6_host populated");
         reset_meltype_host(host);
@@ -405,9 +404,8 @@ impl MeltypeSessionPool {
     }
 
     fn apply_mirror_char(&self, mirror: &mut PreeditMirror, added: &str, was_empty: bool) -> Result<(String, String, bool)> {
-        if mirror.host.is_none() {
-            let lib = MeltypeNativeLib::global()?;
-            let host = lib.create_host()?;
+        if mirror.host.as_ref().is_none_or(MeltypeHost::is_stale) {
+            let host = MeltypeRuntime::global().create_host()?;
             reset_meltype_host(&host);
             mirror.host = Some(host);
         }
@@ -1837,7 +1835,9 @@ fn reset_meltype_host(host: &MeltypeHost) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{meltype_converter_schema, run_custom_action};
+    use crate::config::{
+        build_meltype_converter_schema, meltype_converter_schema, run_custom_action,
+    };
     use crate::types::{ConfigFieldKind, Modifiers};
 
     fn key_ev(keysym: u32, utf8: &str) -> RawKeyEvent {
@@ -1856,8 +1856,21 @@ mod tests {
     fn schema_has_valid_defaults_and_actions() {
         let schema = meltype_converter_schema(None);
         assert_eq!(schema.plugin_id, "meltype.converter");
-        assert!(schema.fields.len() >= 40);
-        assert_eq!(schema.custom_actions.len(), 5);
+        assert!(schema.fields.len() >= 19);
+        let action_ids: Vec<&str> = schema.custom_actions.iter().map(|a| a.id.as_str()).collect();
+        for expected in [
+            "check_runtime",
+            "update_runtime",
+            "reload_runtime",
+            "open_data_dir",
+            "edit_userdict",
+            "edit_romaji_table",
+            "reset_learning",
+        ] {
+            assert!(action_ids.contains(&expected), "missing action {expected}");
+        }
+        assert!(schema.fields.iter().any(|f| f.key == "meltype_runtime_source"));
+        assert!(schema.fields.iter().any(|f| f.key == "meltype_runtime_dir"));
         for f in &schema.fields {
             if let ConfigFieldKind::Select { options, default } = &f.spec {
                 assert!(
@@ -1868,6 +1881,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dynamic_schema_parses_upstream_json_and_filters_platforms() {
+        let tmp = std::env::temp_dir().join("keybay-meltype-schema-test.json");
+        let sample = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "$schema": { "type": "string", "default": "./config.schema.json" },
+                "Enabled": { "type": "boolean", "default": true },
+                "WinOnlyOpt": {
+                    "type": "boolean",
+                    "title": "Windows Only",
+                    "x-platforms": ["Windows"],
+                    "x-category": "1. 全般",
+                    "default": false
+                },
+                "LinuxOpt": {
+                    "type": "boolean",
+                    "title": "Linux Supported",
+                    "description": "Works on Linux",
+                    "x-platforms": ["Windows", "Linux"],
+                    "x-category": "5. 変換",
+                    "default": true
+                },
+                "FuturePreset": {
+                    "enum": ["Fast", "Smart"],
+                    "enumDescriptions": ["Fast Mode", "Smart Mode"],
+                    "title": "Future AI Preset",
+                    "x-category": "14. Experimental",
+                    "default": "Fast"
+                },
+                "ZenzaiModelPath": {
+                    "type": "string",
+                    "title": "Model Path",
+                    "x-category": "5. 変換",
+                    "default": ""
+                }
+            }
+        });
+        std::fs::write(&tmp, sample.to_string()).unwrap();
+        let mut live = serde_json::Map::new();
+        live.insert("FuturePreset".into(), serde_json::json!("Smart"));
+
+        let schema = build_meltype_converter_schema(Some(&live), Some(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+
+        let keys: Vec<&str> = schema.fields.iter().map(|f| f.key.as_str()).collect();
+        assert!(!keys.contains(&"WinOnlyOpt"));
+        assert!(!keys.contains(&"Enabled"));
+        assert!(keys.contains(&"LinuxOpt"));
+        assert!(keys.contains(&"FuturePreset"));
+        assert!(keys.contains(&"ZenzaiModelPath"));
+        assert!(keys.contains(&"meltype_runtime_source"));
+
+        let preset = schema
+            .fields
+            .iter()
+            .find(|f| f.key == "FuturePreset")
+            .unwrap();
+        match &preset.spec {
+            ConfigFieldKind::Select { options, default } => {
+                assert_eq!(default, "Smart");
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[1].label, "Smart Mode");
+            }
+            other => panic!("unexpected spec: {other:?}"),
+        }
+
+        let model = schema
+            .fields
+            .iter()
+            .find(|f| f.key == "ZenzaiModelPath")
+            .unwrap();
+        assert!(matches!(model.spec, ConfigFieldKind::FilePath { .. }));
+        assert_eq!(model.scope.as_deref(), Some("module"));
     }
 
     #[test]
@@ -1890,6 +1979,10 @@ mod tests {
         let check = run_custom_action("check_runtime", &serde_json::json!({})).unwrap();
         assert_eq!(check["ok"], true, "check_runtime failed: {check}");
         assert_eq!(check["has_mozc_helper"], true, "check: {check}");
+        if std::env::var("KEYBAY_MELTYPE_INPROCESS").is_err() {
+            assert_eq!(check["mode"], "worker", "expected isolated worker mode: {check}");
+        }
+        let gen_before = check["generation"].as_u64().unwrap();
 
         let pool = MeltypeSessionPool::new();
         let mut st = SessionState {
@@ -1989,6 +2082,28 @@ mod tests {
             "expected multi-clause stateless conversion to preserve full segment, got {:?}",
             stateless_multi[0].iter().map(|c| &c.text).collect::<Vec<_>>()
         );
+
+        // Verify hot-reloading worker bumps generation and stateless conversion recovers cleanly.
+        if check["mode"] == "worker" {
+            let reloaded = run_custom_action("reload_runtime", &serde_json::json!({})).unwrap();
+            assert_eq!(reloaded["ok"], true, "reload_runtime failed: {reloaded}");
+            assert!(
+                reloaded["generation"].as_u64().unwrap() > gen_before,
+                "expected generation to increment on reload: {reloaded}"
+            );
+            let after_reload = pool
+                .convert_segments_stateless(&[Segment {
+                    reading: "にほんご".into(),
+                    start_byte: 0,
+                    end_byte: "にほんご".len(),
+                    locked: false,
+                }])
+                .unwrap();
+            assert!(
+                after_reload[0].iter().any(|c| c.text == "日本語"),
+                "expected conversion to recover after worker reload"
+            );
+        }
 
         pool.close_session(7001);
     }

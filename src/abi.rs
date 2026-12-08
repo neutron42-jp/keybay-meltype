@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     load_meltype_config_json, meltype_config_path, meltype_converter_schema, run_custom_action,
-    sync_config_to_meltype_file,
+    runtime_prefs_from_converter_json, sync_config_to_meltype_file,
 };
-use crate::native::MeltypeNativeLib;
+use crate::native::MeltypeRuntime;
 use crate::session::MeltypeSessionPool;
 use crate::types::{
     CommittedSegment, ConfigSchema, ConvertRequest, NativeModuleManifest, PluginMetadata,
@@ -121,9 +121,22 @@ pub extern "C" fn keybay_module_create(
 
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(cfg_str)
         && let Some(conv) = val.get("meltype.converter")
-        && let Err(e) = sync_config_to_meltype_file(conv)
     {
-        tracing::warn!("failed to sync meltype config on module init: {e}");
+        let (source, custom_dir) = runtime_prefs_from_converter_json(conv);
+        if let Err(e) = MeltypeRuntime::global().configure_and_ensure(source, custom_dir) {
+            tracing::warn!("failed to configure meltype runtime on module init: {e}");
+        }
+        match sync_config_to_meltype_file(conv) {
+            Ok(true) => {
+                if let Err(e) = MeltypeRuntime::global().restart_if_running() {
+                    tracing::warn!("failed to reload meltype worker after config change: {e}");
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("failed to sync meltype config on module init: {e}");
+            }
+        }
     }
 
     let pool = MeltypeSessionPool::new();
@@ -287,11 +300,15 @@ fn dispatch_call(
             }
             let req: Req = serde_json::from_str(input_json)?;
             if req.method == "ping" {
-                let lib = MeltypeNativeLib::global()?;
+                let info = MeltypeRuntime::global().info()?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "backend": "meltype",
-                    "version": lib.version(),
+                    "version": info.version,
+                    "abi": info.abi,
+                    "mode": info.mode,
+                    "generation": info.generation,
+                    "runtime_dir": info.runtime_dir.display().to_string(),
                 })
                 .to_string())
             } else {

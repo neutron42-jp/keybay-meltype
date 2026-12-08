@@ -5,5 +5,5 @@ pub mod native;
 pub mod session;
 pub mod types;
 
-pub use native::MeltypeNativeLib;
+pub use native::{MeltypeHost, MeltypeNativeLib, MeltypeRuntime};
 pub use session::MeltypeSessionPool;
